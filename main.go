@@ -156,6 +156,7 @@ func run() int {
 
 		hooks := []kprobeHook{
 			{kprobe: "tcp_sendmsg", prog: objsKprobe.TcpSendmsg},
+			{kprobe: "tcp_sendmsg", prog: objsKprobe.TcpSendmsgRet, ret: true},
 			{kprobe: "tcp_cleanup_rbuf", prog: objsKprobe.TcpCleanupRbuf},
 			{kprobe: "tcp_retransmit_skb", prog: objsKprobe.TcpRetransmitSkb},
 			{kprobe: "ip_send_skb", prog: objsKprobe.IpSendSkb},

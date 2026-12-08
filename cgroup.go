@@ -58,6 +58,12 @@ var (
 	// instead of letting the replace drop them. Guarded by cGroupCacheLock.
 	cGroupPending    = make(map[uint64]string)
 	cGroupWalkActive bool
+
+	// cGroupWalkSize is the cache size the last walk installed. The watcher
+	// only ever adds (there is no rmdir event), so it triggers a fresh walk
+	// once the cache outgrows twice this — see cgroupCacheOvergrown.
+	// Guarded by cGroupCacheLock.
+	cGroupWalkSize int
 	// lastCgroupRefreshNano coalesces bursty refresh callers against the last walk.
 	lastCgroupRefreshNano atomic.Int64
 )
@@ -94,6 +100,19 @@ func cgroupInstall(fresh map[uint64]string) {
 
 	cGroupWalkActive = false
 	cGroupCache = fresh
+	cGroupWalkSize = len(fresh)
+}
+
+// cgroupGrowthSlack keeps a small or freshly empty cache from re-walking on
+// every few mkdirs.
+const cgroupGrowthSlack = 1024
+
+// cgroupCacheOvergrown reports whether mkdir events have grown the cache past
+// twice the last walk. Only walks remove dead cgroups, so without this a
+// long run on a node with pod churn accumulates them indefinitely. Caller
+// holds cGroupCacheLock.
+func cgroupCacheOvergrown() bool {
+	return len(cGroupCache) > 2*cGroupWalkSize+cgroupGrowthSlack
 }
 
 // markCgroupUnknown records an unresolved id so the next lookup skips the
@@ -358,7 +377,14 @@ func cGroupWatcher(objs cgroupObjects) (*perf.Reader, error) {
 			}
 
 			delete(cGroupUnknown, event.Cgroupid)
+
+			overgrown := cgroupCacheOvergrown()
 			cGroupCacheLock.Unlock()
+
+			// Outside the lock: the refresh takes it itself.
+			if overgrown {
+				cgroupCacheRefresh(CGroupRootPath)
+			}
 		}
 	}()
 

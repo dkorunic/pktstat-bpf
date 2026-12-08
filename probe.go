@@ -54,9 +54,14 @@ func startKProbes(hooks []kprobeHook, links []link.Link) []link.Link {
 	initialLen := len(links)
 
 	for _, kp := range hooks {
-		l, err = link.Kprobe(kp.kprobe, kp.prog, nil)
+		attach := link.Kprobe
+		if kp.ret {
+			attach = link.Kretprobe
+		}
+
+		l, err = attach(kp.kprobe, kp.prog, nil)
 		if err != nil {
-			log.Printf("Unable to attach %q KProbe: %v", kp.kprobe, err)
+			log.Printf("Unable to attach %q KProbe (return: %v): %v", kp.kprobe, kp.ret, err)
 
 			continue
 		}

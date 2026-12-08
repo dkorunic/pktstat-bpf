@@ -24,6 +24,7 @@ func resetCgroupCacheState(t *testing.T) {
 	clear(cGroupUnknown)
 	clear(cGroupPending)
 	cGroupWalkActive = false
+	cGroupWalkSize = 0
 	cGroupCacheLock.Unlock()
 
 	// Zero the debounce so the next refresh actually walks.
@@ -301,5 +302,43 @@ func TestCGroupToPathDebouncesWalks(t *testing.T) { //nolint:paralleltest // mut
 
 	if remembered {
 		t.Error("an id skipped by the debounce must be retried later, not marked unknown")
+	}
+}
+
+// The watcher only adds entries, so the cache must report itself overgrown
+// once it doubles past the last walk; installing a walk resets the baseline.
+func TestCgroupCacheOvergrown(t *testing.T) { //nolint:paralleltest // mutates the package-global cgroup cache
+	resetCgroupCacheState(t)
+
+	fresh := make(map[uint64]string)
+	for i := range uint64(100) {
+		fresh[i+1] = "/live"
+	}
+
+	cgroupWalkBegin()
+	cgroupInstall(fresh)
+
+	cGroupCacheLock.Lock()
+	defer cGroupCacheLock.Unlock()
+
+	if cGroupWalkSize != 100 {
+		t.Fatalf("cGroupWalkSize = %d after install, want 100", cGroupWalkSize)
+	}
+
+	limit := 2*cGroupWalkSize + cgroupGrowthSlack
+
+	// Fresh ids above the 100 live ones, until the cache sits at the limit.
+	for id := uint64(1000); len(cGroupCache) < limit; id++ {
+		cGroupCache[id] = "/dead"
+	}
+
+	if cgroupCacheOvergrown() {
+		t.Fatalf("overgrown at %d entries, limit %d", len(cGroupCache), limit)
+	}
+
+	cGroupCache[math.MaxUint64] = "/dead"
+
+	if !cgroupCacheOvergrown() {
+		t.Errorf("not overgrown at %d entries, limit %d", len(cGroupCache), limit)
 	}
 }

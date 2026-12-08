@@ -87,6 +87,21 @@ sniff_tcp_sendmsg(struct msghdr *msg, size_t size, const statkey *key) {
   l7_store(&fk, buf, peek, IPPROTO_TCP);
 }
 
+// Thread id → socket of an in-flight tcp_sendmsg, handed from the entry
+// probe to the return probe. LRU: a return the kretprobe misses (maxactive
+// exhausted) must not leak its slot.
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 16384);
+  __type(key, __u64);
+  __type(value, __u64);
+} tcp_send_inflight SEC(".maps");
+
+// Entry: remember the socket and sniff L7 from the user buffer, which is only
+// readable here. Bytes are counted on return: `size` is what was asked for,
+// not what was queued — a non-blocking socket with a full send buffer
+// returns -EAGAIN, and counting `size` per retry overstated a 1.4 MB
+// transfer as 24 GB.
 SEC("kprobe/tcp_sendmsg")
 int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
   statkey key;
@@ -94,7 +109,39 @@ int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
 
   pid_t pid = bpf_get_current_pid_tgid() >> 32;
 
-  // Filter unsupported families before paying for comm/cgroupid lookups.
+  if (!process_tcp(false, sk, &key, pid))
+    return 0;
+
+  __u64 tid = bpf_get_current_pid_tgid();
+  __u64 skp = (__u64)sk;
+  bpf_map_update_elem(&tcp_send_inflight, &tid, &skp, BPF_ANY);
+
+  sniff_tcp_sendmsg(msg, size, &key);
+
+  return 0;
+}
+
+// Return: count the bytes tcp_sendmsg actually queued.
+SEC("kretprobe/tcp_sendmsg")
+int BPF_KRETPROBE(tcp_sendmsg_ret, int ret) {
+  __u64 tid = bpf_get_current_pid_tgid();
+  __u64 *skp = bpf_map_lookup_elem(&tcp_send_inflight, &tid);
+  if (!skp) {
+    return 0;
+  }
+
+  struct sock *sk = (struct sock *)*skp;
+  bpf_map_delete_elem(&tcp_send_inflight, &tid);
+
+  if (ret <= 0) {
+    return 0;
+  }
+
+  statkey key;
+  __builtin_memset(&key, 0, sizeof(key));
+
+  pid_t pid = tid >> 32;
+
   if (!process_tcp(false, sk, &key, pid))
     return 0;
 
@@ -104,8 +151,7 @@ int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
   key.cgroupid = get_current_cgroup_id();
 
   key.dir = DIR_OUT;
-  update_val(&key, size);
-  sniff_tcp_sendmsg(msg, size, &key);
+  update_val(&key, (size_t)ret);
 
   return 0;
 }

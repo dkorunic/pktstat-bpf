@@ -79,6 +79,7 @@ type kprobeStatvalue struct {
 const (
 	kprobeMapFlowAppProto      = "flow_app_proto"
 	kprobeMapPktCount          = "pkt_count"
+	kprobeMapTcpSendInflight   = "tcp_send_inflight"
 	kprobeMapTotalCount        = "total_count"
 	kprobeProgIcmpSend         = "__icmp_send"
 	kprobeProgIcmp6Send        = "icmp6_send"
@@ -94,6 +95,7 @@ const (
 	kprobeProgTcpCleanupRbuf   = "tcp_cleanup_rbuf"
 	kprobeProgTcpRetransmitSkb = "tcp_retransmit_skb"
 	kprobeProgTcpSendmsg       = "tcp_sendmsg"
+	kprobeProgTcpSendmsgRet    = "tcp_sendmsg_ret"
 	kprobeVarAggregateOnly     = "aggregate_only"
 	kprobeVarArpEnabled        = "arp_enabled"
 	kprobeVarCgrpfsMagic       = "cgrpfs_magic"
@@ -162,15 +164,17 @@ type kprobeProgramSpecs struct {
 	TcpCleanupRbuf   *ebpf.ProgramSpec `ebpf:"tcp_cleanup_rbuf"`
 	TcpRetransmitSkb *ebpf.ProgramSpec `ebpf:"tcp_retransmit_skb"`
 	TcpSendmsg       *ebpf.ProgramSpec `ebpf:"tcp_sendmsg"`
+	TcpSendmsgRet    *ebpf.ProgramSpec `ebpf:"tcp_sendmsg_ret"`
 }
 
 // kprobeMapSpecs contains maps before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type kprobeMapSpecs struct {
-	FlowAppProto *ebpf.MapSpec `ebpf:"flow_app_proto"`
-	PktCount     *ebpf.MapSpec `ebpf:"pkt_count"`
-	TotalCount   *ebpf.MapSpec `ebpf:"total_count"`
+	FlowAppProto    *ebpf.MapSpec `ebpf:"flow_app_proto"`
+	PktCount        *ebpf.MapSpec `ebpf:"pkt_count"`
+	TcpSendInflight *ebpf.MapSpec `ebpf:"tcp_send_inflight"`
+	TotalCount      *ebpf.MapSpec `ebpf:"total_count"`
 }
 
 // kprobeVariableSpecs contains global variables before they are loaded into the kernel.
@@ -209,15 +213,17 @@ func (o *kprobeObjects) Close() error {
 //
 // It can be passed to loadKprobeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type kprobeMaps struct {
-	FlowAppProto *ebpf.Map `ebpf:"flow_app_proto"`
-	PktCount     *ebpf.Map `ebpf:"pkt_count"`
-	TotalCount   *ebpf.Map `ebpf:"total_count"`
+	FlowAppProto    *ebpf.Map `ebpf:"flow_app_proto"`
+	PktCount        *ebpf.Map `ebpf:"pkt_count"`
+	TcpSendInflight *ebpf.Map `ebpf:"tcp_send_inflight"`
+	TotalCount      *ebpf.Map `ebpf:"total_count"`
 }
 
 func (m *kprobeMaps) Close() error {
 	return _KprobeClose(
 		m.FlowAppProto,
 		m.PktCount,
+		m.TcpSendInflight,
 		m.TotalCount,
 	)
 }
@@ -256,6 +262,7 @@ type kprobePrograms struct {
 	TcpCleanupRbuf   *ebpf.Program `ebpf:"tcp_cleanup_rbuf"`
 	TcpRetransmitSkb *ebpf.Program `ebpf:"tcp_retransmit_skb"`
 	TcpSendmsg       *ebpf.Program `ebpf:"tcp_sendmsg"`
+	TcpSendmsgRet    *ebpf.Program `ebpf:"tcp_sendmsg_ret"`
 }
 
 func (p *kprobePrograms) Close() error {
@@ -274,6 +281,7 @@ func (p *kprobePrograms) Close() error {
 		p.TcpCleanupRbuf,
 		p.TcpRetransmitSkb,
 		p.TcpSendmsg,
+		p.TcpSendmsgRet,
 	)
 }
 

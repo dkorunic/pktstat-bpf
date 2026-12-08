@@ -48,7 +48,9 @@ int trace_cgroup_mkdir(struct bpf_raw_tracepoint_args *ctx) {
     return 0;
   }
 
-  bpf_probe_read_str(val->path, PATH_MAX, path);
+  // _kernel_ variant: the legacy bpf_probe_read_str exists only on
+  // architectures whose kernel and user address spaces do not overlap.
+  bpf_probe_read_kernel_str(val->path, PATH_MAX, path);
   val->cgroupid = cgroupid;
 
   bpf_perf_event_output(ctx, &perf_cgroup_event, BPF_F_CURRENT_CPU, val,

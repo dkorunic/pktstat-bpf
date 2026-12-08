@@ -35,6 +35,7 @@ type statEntry struct {
 type kprobeHook struct {
 	prog   *ebpf.Program
 	kprobe string
+	ret    bool // attach as a kretprobe (function return)
 }
 
 // aggEntry is one aggregated row: either the grand total (Key == "") or one
