@@ -7,6 +7,7 @@ package main
 
 import (
 	"net/netip"
+	"time"
 
 	"github.com/cilium/ebpf"
 )
@@ -20,6 +21,10 @@ type statEntry struct {
 	AppProto string     `json:"appProto,omitempty"`
 	Dir      string     `json:"dir,omitempty"`
 	Reason   string     `json:"dropReason,omitempty"` // --drops only
+
+	// Time stamps --interval reports (the end of the interval); zero and
+	// omitted otherwise.
+	Time time.Time `json:"time,omitzero"`
 
 	// NetnsName is the /run/netns name of Netns, when it has one.
 	NetnsName string  `json:"netnsName,omitempty"`
@@ -52,12 +57,13 @@ type kprobeHook struct {
 // and reporting 0 would be indistinguishable from "no traffic". Nil means
 // unknown and is omitted from both output formats.
 type aggEntry struct {
-	Flows   *uint64 `json:"flows,omitempty"`
-	Key     string  `json:"key,omitempty"`
-	Bytes   uint64  `json:"bytes"`
-	Packets uint64  `json:"packets"`
-	Bitrate float64 `json:"bitrate"`
-	Pps     float64 `json:"pps"`
+	Time    time.Time `json:"time,omitzero"` // see statEntry.Time
+	Flows   *uint64   `json:"flows,omitempty"`
+	Key     string    `json:"key,omitempty"`
+	Bytes   uint64    `json:"bytes"`
+	Packets uint64    `json:"packets"`
+	Bitrate float64   `json:"bitrate"`
+	Pps     float64   `json:"pps"`
 }
 
 const bitsPerByte = 8

@@ -387,7 +387,7 @@ By default, pktstat-bpf prints one report when the capture window closes. `--int
 pktstat-bpf --interval 10s --timeout 0 --json --aggregate-by srcnet --top 20
 ```
 
-In JSON mode each interval is one array on one line (JSON Lines). In plain mode each report starts with a `--- <RFC 3339 timestamp> ---` header. Flows with no traffic in an interval are left out. When the run ends, a final partial interval is printed only if it covers at least half an interval: rates over a few milliseconds are noise, and could trip a threshold on their own. Remember the default `--timeout` of 10 minutes: pass `--timeout 0` to run indefinitely.
+In JSON mode each interval is one array on one line (JSON Lines), and every row in it carries the report time as `"time"` (RFC 3339, end of the interval). In plain mode each report starts with a `--- <RFC 3339 timestamp> ---` header with the same time. Flows with no traffic in an interval are left out. When the run ends, a final partial interval is printed only if it covers at least half an interval: rates over a few milliseconds are noise, and could trip a threshold on their own. Remember the default `--timeout` of 10 minutes: pass `--timeout 0` to run indefinitely.
 
 The kernel counters are cumulative and are never reset, because resetting them would race with the eBPF programs. pktstat-bpf instead subtracts the previous snapshot in userspace. When LRU eviction drops a flow and it reappears with a smaller counter, all of its new count is treated as traffic in the current interval.
 

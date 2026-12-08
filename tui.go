@@ -51,6 +51,12 @@ type tuiState struct {
 	sortIdx    atomic.Int32
 	aggIdx     atomic.Int32 // index into aggregateKeys(); -1 = per-flow view
 	paused     atomic.Bool
+
+	// readMu is held while the updater reads the BPF maps. drawTUI takes it
+	// after closing done, so run's deferred close of the maps can never land
+	// mid-read ("bad file descriptor"). The updater cannot simply be joined:
+	// once Run returns, its pending QueueUpdateDraw blocks forever.
+	readMu sync.Mutex
 }
 
 // drawTUI displays an interactive table of per-flow (or, after 'a', grouped)
@@ -211,6 +217,10 @@ func drawTUI(pktCount, l7, totalCount *ebpf.Map, startTime time.Time) {
 		Run()
 
 	close(done)
+
+	// Wait out an in-flight map read; later ones see done and return.
+	st.readMu.Lock()
+	defer st.readMu.Unlock()
 }
 
 // rowMatchesText reports whether any displayed field of e contains needle
@@ -315,8 +325,21 @@ func updateStatsTable(app *tview.Application, table *tview.Table, st *tuiState, 
 
 		// Read off the tview goroutine so it isn't blocked on the syscall. The
 		// total goes first so ongoing traffic cannot fake an eviction loss.
+		st.readMu.Lock()
+
+		select {
+		case <-done:
+			st.readMu.Unlock()
+			slotMu[bufIdx].Unlock()
+
+			return
+		default:
+		}
+
 		total, totalErr := readTotals(totalCount, startTime)
 		snapshot, _ := processMap(pktCount, l7, startTime, sortFuncs[st.sortIdx.Load()], statsBufs[bufIdx])
+
+		st.readMu.Unlock()
 
 		var loss float64
 		if totalErr == nil {

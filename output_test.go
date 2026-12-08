@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Shared test literals; repeated inline they trip goconst across the package.
@@ -1581,6 +1582,29 @@ func TestSortAgg(t *testing.T) {
 
 		if got := strings.Join(keys, ","); got != want {
 			t.Errorf("sortAgg(idx %d) order = %q, want %q", idx, got, want)
+		}
+	}
+}
+
+func TestIntervalTimeField(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 12, 8, 13, 0, 5, 0, time.UTC)
+
+	for name, v := range map[string]any{
+		"flow": &statEntry{Time: ts},
+		"agg":  &aggEntry{Time: ts},
+	} {
+		b, err := json.Marshal(v)
+		if err != nil || !strings.Contains(string(b), `"time":"2026-12-08T13:00:05Z"`) {
+			t.Errorf("%s: %s, %v", name, b, err)
+		}
+	}
+
+	for name, v := range map[string]any{"flow": &statEntry{}, "agg": &aggEntry{}} {
+		b, err := json.Marshal(v)
+		if err != nil || strings.Contains(string(b), `"time"`) {
+			t.Errorf("%s without interval: %s, %v", name, b, err)
 		}
 	}
 }

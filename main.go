@@ -484,6 +484,9 @@ func runInterval(ctx context.Context, pktCount, l7Map, totalCount *ebpf.Map, sta
 
 		reported = true
 
+		// Plain reports get a header; JSON rows carry the same time in a
+		// "time" field, keeping each line a bare array as before.
+		now = now.Truncate(time.Second)
 		if !*jsonOutput {
 			fmt.Printf("--- %s ---\n", now.Format(time.RFC3339))
 		}
@@ -496,7 +499,7 @@ func runInterval(ctx context.Context, pktCount, l7Map, totalCount *ebpf.Map, sta
 				return false, err
 			}
 
-			delta := aggEntry{Bytes: total.Bytes - prevTotal.Bytes, Packets: total.Packets - prevTotal.Packets}
+			delta := aggEntry{Bytes: total.Bytes - prevTotal.Bytes, Packets: total.Packets - prevTotal.Packets, Time: now}
 			prevTotal = total
 
 			delta.setRates(dur)
@@ -523,9 +526,18 @@ func runInterval(ctx context.Context, pktCount, l7Map, totalCount *ebpf.Map, sta
 			m = filterRows(flowDeltas(m, &prevFlows, dur, partial), flowFilter)
 			bitrateSort(m)
 
+			for i := range m {
+				m[i].Time = now
+			}
+
 			switch {
 			case *aggregate:
-				exceeded = emitAggregate(aggregateStats(m, aggregateKeyFn, dur))
+				agg := aggregateStats(m, aggregateKeyFn, dur)
+				for i := range agg {
+					agg[i].Time = now
+				}
+
+				exceeded = emitAggregate(agg)
 			case *jsonOutput:
 				outputJSON(topRows(m, *topN))
 			default:
