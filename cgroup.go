@@ -428,10 +428,12 @@ func cGroupWatcher(objs cgroupObjects) (*perf.Reader, error) {
 // the verifier can fold the v1/v2 branch at load time.
 //
 // Returns one of:
-//   - Cgroup1FsMagic — root is cgroup v1 (legacy); also returned for hybrid
-//     systemd setups where root is tmpfs but /sys/fs/cgroup/unified is v2,
-//     because v1 syscalls remain the working path under hybrid.
-//   - Cgroup2FsMagic — root is the cgroup v2 unified hierarchy.
+//   - Cgroup1FsMagic — cgroup v1 only (legacy).
+//   - Cgroup2FsMagic — the v2 unified hierarchy at /sys/fs/cgroup, or a
+//     hybrid systemd setup (tmpfs root, v2 at /sys/fs/cgroup/unified).
+//     systemd mirrors every unit into the v2 hierarchy under hybrid, so its
+//     ids (bpf_get_current_cgroup_id, bpf_skb_cgroup_id) name the service,
+//     while the v1 subsys[0] hierarchy (cpuset) usually has only a root.
 //
 // The function is safe to call concurrently.
 func getCgroupFsMagic() (uint64, error) {
@@ -452,9 +454,9 @@ func getCgroupFsMagic() (uint64, error) {
 	case TmpFsMagic:
 		err := syscall.Statfs(CGroupRootPathUnified, &stat)
 		if err == nil && stat.Type == Cgroup2FsMagic {
-			log.Printf("Detected cgroup v1 and v2 in hybrid mode")
+			log.Printf("Detected cgroup v1 and v2 in hybrid mode, using v2")
 
-			return Cgroup1FsMagic, nil
+			return Cgroup2FsMagic, nil
 		}
 
 		log.Printf("Detected cgroup v1 (legacy)")
@@ -466,12 +468,22 @@ func getCgroupFsMagic() (uint64, error) {
 }
 
 // setCgroupHierarchy points the cgroup cache at the hierarchy whose ids the
-// BPF side reports. v2 has one hierarchy and needs nothing. Under v1 the
+// BPF side reports. Under v2 that is the unified hierarchy: /sys/fs/cgroup,
+// or /sys/fs/cgroup/unified on a hybrid host. Under v1 the
 // BPF side reads task->cgroups->subsys[0] (subsys0 true), whose hierarchy is
 // found from /proc/cgroups and /proc/self/mountinfo; cgroup mode without
 // that walk (subsys0 false) reports the socket's v2 cgroup instead.
 func setCgroupHierarchy(magic uint64, subsys0 bool) {
 	if magic == Cgroup2FsMagic {
+		var stat syscall.Statfs_t
+
+		err := syscall.Statfs(CGroupRootPath, &stat)
+		if err == nil && stat.Type != Cgroup2FsMagic {
+			cgroupRoot = CGroupRootPathUnified
+		}
+
+		cgroupHier = 0
+
 		return
 	}
 
