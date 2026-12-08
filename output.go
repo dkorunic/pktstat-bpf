@@ -195,6 +195,30 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 			sb.WriteString(v.Reason)
 		}
 
+		if v.TCPFlags != 0 {
+			sb.WriteString(", flags: ")
+			sb.WriteString(tcpFlagsString(v.TCPFlags))
+		}
+
+		if v.SRTTUs != 0 {
+			sb.WriteString(", srtt: ")
+			sb.WriteString((time.Duration(v.SRTTUs) * time.Microsecond).String())
+		}
+
+		if v.DNSResponses != 0 {
+			sb.WriteString(", dns: ")
+			sb.WriteString(v.DNSRcode)
+			sb.WriteString(", dnsErrors: ")
+			sb.WriteString(strconv.FormatUint(uint64(v.DNSErrors), 10))
+			sb.WriteByte('/')
+			sb.WriteString(strconv.FormatUint(uint64(v.DNSResponses), 10))
+
+			if v.DNSLatencyUs != 0 {
+				sb.WriteString(", dnsLatency: ")
+				sb.WriteString((time.Duration(v.DNSLatencyUs) * time.Microsecond).String()) //nolint:gosec // µs fits
+			}
+		}
+
 		switch v.Proto {
 		case protoICMPv4, protoICMPv6:
 			sb.WriteString(", src: ")
@@ -262,6 +286,14 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 			sb.Write(addrBuf)
 		}
 
+		if v.NatSrcIP.IsValid() {
+			sb.WriteString(", nat: ")
+			addrBuf = netip.AddrPortFrom(v.NatSrcIP, v.NatSrcPort).AppendTo(addrBuf[:0])
+			addrBuf = append(addrBuf, " -> "...)
+			addrBuf = netip.AddrPortFrom(v.NatDstIP, v.NatDstPort).AppendTo(addrBuf)
+			sb.Write(addrBuf)
+		}
+
 		if showProcessInfo {
 			if v.Pid > 0 {
 				sb.WriteString(", pid: ")
@@ -326,10 +358,11 @@ func (e *statEntry) MarshalJSON() ([]byte, error) {
 		ARPOp    string  `json:"arpOp,omitempty"`
 		OSPFType string  `json:"ospfType,omitempty"`
 		GREInner string  `json:"greInner,omitempty"`
+		TCPFlags string  `json:"tcpFlags,omitempty"`
 		OSPFVer  uint8   `json:"ospfVersion,omitempty"`
 	}
 
-	ext := extended{alias: (*alias)(e)}
+	ext := extended{alias: (*alias)(e), TCPFlags: tcpFlagsString(e.TCPFlags)}
 
 	switch e.Proto {
 	case protoESP, protoAH:
@@ -535,6 +568,8 @@ var aggKeyFuncs = map[string]func(statEntry) string{
 	netnsKey:    netnsLabel,
 	"reason":    func(e statEntry) string { return e.Reason },
 	"container": func(e statEntry) string { return containerFromCgroup(e.CGroup) },
+	"tcpflags":  func(e statEntry) string { return tcpFlagsString(e.TCPFlags) },
+	"dnsrcode":  func(e statEntry) string { return e.DNSRcode },
 }
 
 // Kubernetes and container runtimes encode identity in the cgroup path, for

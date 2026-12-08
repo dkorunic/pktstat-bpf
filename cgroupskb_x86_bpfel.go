@@ -13,6 +13,39 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type cgroupSkbDnsinfo struct {
+	_            structs.HostLayout
+	LatencySumNs uint64
+	Responses    uint32
+	Matched      uint32
+	Errors       uint32
+	Rcode        uint8
+	Pad          [3]uint8
+}
+
+type cgroupSkbDnskey struct {
+	_     structs.HostLayout
+	Srcip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Dstip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	SrcPort uint16
+	DstPort uint16
+	Id      uint16
+	Proto   uint8
+	Pad     uint8
+}
+
 type cgroupSkbFilterNet struct {
 	_    structs.HostLayout
 	Addr [4]uint32
@@ -76,16 +109,21 @@ type cgroupSkbStatkey struct {
 }
 
 type cgroupSkbStatvalue struct {
-	_       structs.HostLayout
-	Packets uint64
-	Bytes   uint64
+	_        structs.HostLayout
+	Packets  uint64
+	Bytes    uint64
+	TcpFlags uint8
+	Pad      [7]uint8
 }
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	cgroupSkbMapDnsPending         = "dns_pending"
 	cgroupSkbMapFlowAppProto       = "flow_app_proto"
+	cgroupSkbMapFlowDns            = "flow_dns"
+	cgroupSkbMapFlowRtt            = "flow_rtt"
 	cgroupSkbMapPktCount           = "pkt_count"
 	cgroupSkbMapSockInfo           = "sock_info"
 	cgroupSkbMapTotalCount         = "total_count"
@@ -161,7 +199,10 @@ type cgroupSkbProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type cgroupSkbMapSpecs struct {
+	DnsPending   *ebpf.MapSpec `ebpf:"dns_pending"`
 	FlowAppProto *ebpf.MapSpec `ebpf:"flow_app_proto"`
+	FlowDns      *ebpf.MapSpec `ebpf:"flow_dns"`
+	FlowRtt      *ebpf.MapSpec `ebpf:"flow_rtt"`
 	PktCount     *ebpf.MapSpec `ebpf:"pkt_count"`
 	SockInfo     *ebpf.MapSpec `ebpf:"sock_info"`
 	TotalCount   *ebpf.MapSpec `ebpf:"total_count"`
@@ -207,7 +248,10 @@ func (o *cgroupSkbObjects) Close() error {
 //
 // It can be passed to loadCgroupSkbObjects or ebpf.CollectionSpec.LoadAndAssign.
 type cgroupSkbMaps struct {
+	DnsPending   *ebpf.Map `ebpf:"dns_pending"`
 	FlowAppProto *ebpf.Map `ebpf:"flow_app_proto"`
+	FlowDns      *ebpf.Map `ebpf:"flow_dns"`
+	FlowRtt      *ebpf.Map `ebpf:"flow_rtt"`
 	PktCount     *ebpf.Map `ebpf:"pkt_count"`
 	SockInfo     *ebpf.Map `ebpf:"sock_info"`
 	TotalCount   *ebpf.Map `ebpf:"total_count"`
@@ -215,7 +259,10 @@ type cgroupSkbMaps struct {
 
 func (m *cgroupSkbMaps) Close() error {
 	return _CgroupSkbClose(
+		m.DnsPending,
 		m.FlowAppProto,
+		m.FlowDns,
+		m.FlowRtt,
 		m.PktCount,
 		m.SockInfo,
 		m.TotalCount,

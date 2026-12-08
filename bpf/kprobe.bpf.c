@@ -125,6 +125,35 @@ struct {
   __type(value, statkey);
 } tcp_send_inflight SEC(".maps");
 
+// record_srtt stores sk's smoothed RTT for key's flow (flow_rtt, shared with
+// the packet modes). tcp_sock.srtt_us is kept left-shifted by 3 (RFC 6298
+// fixed point). key is in the counted row's orientation (send: src = local,
+// receive: src = remote), so each row finds its own entry.
+static inline __attribute__((always_inline)) void
+record_srtt(struct sock *sk, const statkey *key) {
+  rtt_store(key, BPF_CORE_READ((struct tcp_sock *)sk, srtt_us) >> 3);
+}
+
+// dns_track_skb feeds a UDP port-53 datagram's header to dns_track. Linear
+// data only, as in detect_and_cache_l7_skb.
+static inline __attribute__((always_inline)) void
+dns_track_skb(struct sk_buff *skb, const statkey *key) {
+  if (key->src_port != DNS_PORT && key->dst_port != DNS_PORT) {
+    return;
+  }
+
+  unsigned char *head = (unsigned char *)BPF_CORE_READ(skb, head);
+  __u32 off = (__u32)BPF_CORE_READ(skb, transport_header) +
+              (__u32)sizeof(struct udphdr);
+  __u8 hdr[DNS_HDR_LEN];
+  if (off + DNS_HDR_LEN > (__u32)BPF_CORE_READ(skb, tail) ||
+      bpf_probe_read_kernel(hdr, DNS_HDR_LEN, head + off) != 0) {
+    return;
+  }
+
+  dns_track(key, hdr);
+}
+
 // Entry: build the flow key and sniff L7 from the user buffer, which is only
 // readable here. Bytes are counted on return: `size` is what was asked for,
 // not what was queued — a non-blocking socket with a full send buffer
@@ -151,6 +180,7 @@ int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
   bpf_map_update_elem(&tcp_send_inflight, &tid, &key, BPF_ANY);
 
   sniff_tcp_sendmsg(msg, size, &key);
+  record_srtt(sk, &key);
 
   return 0;
 }
@@ -243,6 +273,7 @@ int BPF_KPROBE(tcp_cleanup_rbuf, struct sock *sk, int copied) {
   key.netns = sk_netns(sk);
   key.dir = DIR_IN;
   update_val(&key, consumed);
+  record_srtt(sk, &key);
 
   return 0;
 }
@@ -276,6 +307,7 @@ int BPF_KPROBE(ip_send_skb, struct net *net, struct sk_buff *skb) {
   __u16 th_off = BPF_CORE_READ(skb, transport_header);
   detect_and_cache_l7_skb(skb, (__u32)th_off + (__u32)sizeof(struct udphdr),
                           &key);
+  dns_track_skb(skb, &key);
 
   return 0;
 }
@@ -309,6 +341,7 @@ int BPF_KPROBE(ip6_send_skb, struct sk_buff *skb) {
   __u16 th_off = BPF_CORE_READ(skb, transport_header);
   detect_and_cache_l7_skb(skb, (__u32)th_off + (__u32)sizeof(struct udphdr),
                           &key);
+  dns_track_skb(skb, &key);
 
   return 0;
 }
@@ -340,6 +373,7 @@ int BPF_KPROBE(skb_consume_udp, struct sock *sk, struct sk_buff *skb, int len) {
   __u16 th_off = BPF_CORE_READ(skb, transport_header);
   detect_and_cache_l7_skb(skb, (__u32)th_off + (__u32)sizeof(struct udphdr),
                           &key);
+  dns_track_skb(skb, &key);
 
   return 0;
 }

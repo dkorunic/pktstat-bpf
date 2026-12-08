@@ -13,6 +13,39 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type dropDnsinfo struct {
+	_            structs.HostLayout
+	LatencySumNs uint64
+	Responses    uint32
+	Matched      uint32
+	Errors       uint32
+	Rcode        uint8
+	Pad          [3]uint8
+}
+
+type dropDnskey struct {
+	_     structs.HostLayout
+	Srcip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Dstip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	SrcPort uint16
+	DstPort uint16
+	Id      uint16
+	Proto   uint8
+	Pad     uint8
+}
+
 type dropFilterNet struct {
 	_    structs.HostLayout
 	Addr [4]uint32
@@ -69,16 +102,21 @@ type dropStatkey struct {
 }
 
 type dropStatvalue struct {
-	_       structs.HostLayout
-	Packets uint64
-	Bytes   uint64
+	_        structs.HostLayout
+	Packets  uint64
+	Bytes    uint64
+	TcpFlags uint8
+	Pad      [7]uint8
 }
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	dropMapDnsPending     = "dns_pending"
 	dropMapFlowAppProto   = "flow_app_proto"
+	dropMapFlowDns        = "flow_dns"
+	dropMapFlowRtt        = "flow_rtt"
 	dropMapPktCount       = "pkt_count"
 	dropMapTotalCount     = "total_count"
 	dropProgKfreeSkb      = "kfree_skb"
@@ -146,7 +184,10 @@ type dropProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type dropMapSpecs struct {
+	DnsPending   *ebpf.MapSpec `ebpf:"dns_pending"`
 	FlowAppProto *ebpf.MapSpec `ebpf:"flow_app_proto"`
+	FlowDns      *ebpf.MapSpec `ebpf:"flow_dns"`
+	FlowRtt      *ebpf.MapSpec `ebpf:"flow_rtt"`
 	PktCount     *ebpf.MapSpec `ebpf:"pkt_count"`
 	TotalCount   *ebpf.MapSpec `ebpf:"total_count"`
 }
@@ -190,14 +231,20 @@ func (o *dropObjects) Close() error {
 //
 // It can be passed to loadDropObjects or ebpf.CollectionSpec.LoadAndAssign.
 type dropMaps struct {
+	DnsPending   *ebpf.Map `ebpf:"dns_pending"`
 	FlowAppProto *ebpf.Map `ebpf:"flow_app_proto"`
+	FlowDns      *ebpf.Map `ebpf:"flow_dns"`
+	FlowRtt      *ebpf.Map `ebpf:"flow_rtt"`
 	PktCount     *ebpf.Map `ebpf:"pkt_count"`
 	TotalCount   *ebpf.Map `ebpf:"total_count"`
 }
 
 func (m *dropMaps) Close() error {
 	return _DropClose(
+		m.DnsPending,
 		m.FlowAppProto,
+		m.FlowDns,
+		m.FlowRtt,
 		m.PktCount,
 		m.TotalCount,
 	)

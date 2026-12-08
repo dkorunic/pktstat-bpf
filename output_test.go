@@ -56,6 +56,54 @@ func TestOutputPlainIPsecESP(t *testing.T) {
 	}
 }
 
+func TestOutputPlainAnnotations(t *testing.T) {
+	t.Parallel()
+
+	e := mkEntry("UDP", 40000, 53)
+	e.TCPFlags = 0x12
+	e.SRTTUs = 1500
+	e.DNSRcode, e.DNSResponses, e.DNSErrors, e.DNSLatencyUs = dnsRcodeName(3), 3, 1, 2500
+	e.NatSrcIP, e.NatDstIP = netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("10.244.0.7")
+	e.NatSrcPort, e.NatDstPort = 40000, 5353
+
+	out := outputPlain([]statEntry{e}, false)
+
+	for _, want := range []string{
+		"flags: SYN|ACK", "srtt: 1.5ms", "dns: NXDOMAIN", "dnsErrors: 1/3", "dnsLatency: 2.5ms",
+		"nat: 192.0.2.1:40000 -> 10.244.0.7:5353",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("outputPlain missing %q in:\n%s", want, out)
+		}
+	}
+
+	js, err := json.Marshal(&e)
+	if err != nil {
+		t.Fatalf("MarshalJSON: %v", err)
+	}
+
+	for _, want := range []string{
+		`"tcpFlags":"SYN|ACK"`, `"srttUs":1500`, `"dnsRcode":"NXDOMAIN"`, `"dnsLatencyUs":2500`,
+		`"natDstIp":"10.244.0.7"`, `"natDstPort":5353`,
+	} {
+		if !strings.Contains(string(js), want) {
+			t.Errorf("JSON missing %s in %s", want, js)
+		}
+	}
+
+	// An unannotated row grows no new keys.
+	plain, err := json.Marshal(new(mkEntry("UDP", 1, 2)))
+	if err != nil {
+		t.Fatalf("MarshalJSON: %v", err)
+	}
+
+	for _, absent := range []string{"tcpFlags", "srttUs", "dns", "nat"} {
+		if strings.Contains(string(plain), absent) {
+			t.Errorf("unannotated JSON has %q: %s", absent, plain)
+		}
+	}
+}
+
 func TestOutputPlainIPsecAH(t *testing.T) {
 	t.Parallel()
 

@@ -13,6 +13,39 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type xdpDnsinfo struct {
+	_            structs.HostLayout
+	LatencySumNs uint64
+	Responses    uint32
+	Matched      uint32
+	Errors       uint32
+	Rcode        uint8
+	Pad          [3]uint8
+}
+
+type xdpDnskey struct {
+	_     structs.HostLayout
+	Srcip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Dstip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	SrcPort uint16
+	DstPort uint16
+	Id      uint16
+	Proto   uint8
+	Pad     uint8
+}
+
 type xdpFilterNet struct {
 	_    structs.HostLayout
 	Addr [4]uint32
@@ -69,16 +102,21 @@ type xdpStatkey struct {
 }
 
 type xdpStatvalue struct {
-	_       structs.HostLayout
-	Packets uint64
-	Bytes   uint64
+	_        structs.HostLayout
+	Packets  uint64
+	Bytes    uint64
+	TcpFlags uint8
+	Pad      [7]uint8
 }
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	xdpMapDnsPending       = "dns_pending"
 	xdpMapFlowAppProto     = "flow_app_proto"
+	xdpMapFlowDns          = "flow_dns"
+	xdpMapFlowRtt          = "flow_rtt"
 	xdpMapPktCount         = "pkt_count"
 	xdpMapTotalCount       = "total_count"
 	xdpProgXdpCountPackets = "xdp_count_packets"
@@ -146,7 +184,10 @@ type xdpProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpMapSpecs struct {
+	DnsPending   *ebpf.MapSpec `ebpf:"dns_pending"`
 	FlowAppProto *ebpf.MapSpec `ebpf:"flow_app_proto"`
+	FlowDns      *ebpf.MapSpec `ebpf:"flow_dns"`
+	FlowRtt      *ebpf.MapSpec `ebpf:"flow_rtt"`
 	PktCount     *ebpf.MapSpec `ebpf:"pkt_count"`
 	TotalCount   *ebpf.MapSpec `ebpf:"total_count"`
 }
@@ -190,14 +231,20 @@ func (o *xdpObjects) Close() error {
 //
 // It can be passed to loadXdpObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpMaps struct {
+	DnsPending   *ebpf.Map `ebpf:"dns_pending"`
 	FlowAppProto *ebpf.Map `ebpf:"flow_app_proto"`
+	FlowDns      *ebpf.Map `ebpf:"flow_dns"`
+	FlowRtt      *ebpf.Map `ebpf:"flow_rtt"`
 	PktCount     *ebpf.Map `ebpf:"pkt_count"`
 	TotalCount   *ebpf.Map `ebpf:"total_count"`
 }
 
 func (m *xdpMaps) Close() error {
 	return _XdpClose(
+		m.DnsPending,
 		m.FlowAppProto,
+		m.FlowDns,
+		m.FlowRtt,
 		m.PktCount,
 		m.TotalCount,
 	)

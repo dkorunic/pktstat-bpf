@@ -77,6 +77,30 @@ func TestApplyMaxEntriesPatchesTCMaps(t *testing.T) { //nolint:paralleltest // m
 	}
 }
 
+func TestApplyMaxEntriesPatchesKprobeFlowRTT(t *testing.T) { //nolint:paralleltest // mutates package-level flag globals
+	withFlags(t, 8192, false)
+
+	spec, err := loadKprobe()
+	if err != nil {
+		t.Fatalf("loadKprobe: %v", err)
+	}
+
+	applyMaxEntries(spec)
+
+	m, ok := spec.Maps["flow_rtt"]
+	if !ok {
+		t.Fatal("map flow_rtt missing from KProbe spec")
+	}
+
+	if m.MaxEntries != 8192 {
+		t.Errorf("KProbe flow_rtt.MaxEntries = %d, want 8192", m.MaxEntries)
+	}
+
+	if int(m.KeySize) != binary.Size(tcFlowkey{}) || m.ValueSize != 4 {
+		t.Errorf("flow_rtt key/value = %d/%d, want %d/4", m.KeySize, m.ValueSize, binary.Size(tcFlowkey{}))
+	}
+}
+
 func TestApplyMaxEntriesPatchesCgroupSkbSockInfo(t *testing.T) { //nolint:paralleltest // mutates package-level flag globals
 	withFlags(t, 32768, false)
 
@@ -558,6 +582,70 @@ func TestStatkeyDirKeepsKeySize(t *testing.T) {
 		if _, ok := spec.Programs[prog]; !ok {
 			t.Errorf("TC spec lacks program %q", prog)
 		}
+	}
+}
+
+// The new tcp_flags byte (plus explicit pad) grows statvalue to 24 bytes;
+// Go and C must agree or every per-CPU read misparses.
+func TestStatvalueSize(t *testing.T) {
+	t.Parallel()
+
+	spec, err := loadTc()
+	if err != nil {
+		t.Fatalf("loadTc: %v", err)
+	}
+
+	for _, name := range []string{tcMapPktCount, tcMapTotalCount} {
+		if got, want := int(spec.Maps[name].ValueSize), binary.Size(tcStatvalue{}); got != want || got != 24 {
+			t.Errorf("%s ValueSize = %d, Go statvalue = %d, want both 24", name, got, want)
+		}
+	}
+}
+
+// NAT keys are converted to tcFlowkey and back, so both layouts must match
+// the one in counter_common.h, and nat_xlat must follow --max-entries.
+func TestNatSpec(t *testing.T) { //nolint:paralleltest // mutates package-level flag globals
+	withFlags(t, 4096, false)
+
+	spec, err := loadNat()
+	if err != nil {
+		t.Fatalf("loadNat: %v", err)
+	}
+
+	applyMaxEntries(spec)
+
+	m := spec.Maps["nat_xlat"]
+	if int(m.KeySize) != binary.Size(tcFlowkey{}) || int(m.ValueSize) != binary.Size(natNatval{}) {
+		t.Errorf("nat_xlat key/value = %d/%d, want %d/%d", m.KeySize, m.ValueSize, binary.Size(tcFlowkey{}), binary.Size(natNatval{}))
+	}
+
+	if m.MaxEntries != 4096 {
+		t.Errorf("nat_xlat.MaxEntries = %d, want 4096", m.MaxEntries)
+	}
+
+	if _, ok := spec.Programs["nf_nat_manip_pkt"]; !ok {
+		t.Error("NAT spec lacks program nf_nat_manip_pkt")
+	}
+}
+
+func TestShrinkUnusedMaps(t *testing.T) {
+	t.Parallel()
+
+	spec, err := loadDrop()
+	if err != nil {
+		t.Fatalf("loadDrop: %v", err)
+	}
+
+	shrinkUnusedMaps(spec, "flow_rtt", "flow_dns", "no_such_map")
+
+	for _, name := range []string{"flow_rtt", "flow_dns"} {
+		if got := spec.Maps[name].MaxEntries; got != 1 {
+			t.Errorf("%s.MaxEntries = %d, want 1", name, got)
+		}
+	}
+
+	if got := spec.Maps[dropMapPktCount].MaxEntries; got == 1 {
+		t.Error("pkt_count was shrunk too")
 	}
 }
 

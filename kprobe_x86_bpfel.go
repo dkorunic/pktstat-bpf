@@ -13,6 +13,39 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type kprobeDnsinfo struct {
+	_            structs.HostLayout
+	LatencySumNs uint64
+	Responses    uint32
+	Matched      uint32
+	Errors       uint32
+	Rcode        uint8
+	Pad          [3]uint8
+}
+
+type kprobeDnskey struct {
+	_     structs.HostLayout
+	Srcip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Dstip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	SrcPort uint16
+	DstPort uint16
+	Id      uint16
+	Proto   uint8
+	Pad     uint8
+}
+
 type kprobeFilterNet struct {
 	_    structs.HostLayout
 	Addr [4]uint32
@@ -69,16 +102,21 @@ type kprobeStatkey struct {
 }
 
 type kprobeStatvalue struct {
-	_       structs.HostLayout
-	Packets uint64
-	Bytes   uint64
+	_        structs.HostLayout
+	Packets  uint64
+	Bytes    uint64
+	TcpFlags uint8
+	Pad      [7]uint8
 }
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	kprobeMapDnsPending        = "dns_pending"
 	kprobeMapFlowAppProto      = "flow_app_proto"
+	kprobeMapFlowDns           = "flow_dns"
+	kprobeMapFlowRtt           = "flow_rtt"
 	kprobeMapPktCount          = "pkt_count"
 	kprobeMapTcpRcvSeq         = "tcp_rcv_seq"
 	kprobeMapTcpSendInflight   = "tcp_send_inflight"
@@ -177,7 +215,10 @@ type kprobeProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type kprobeMapSpecs struct {
+	DnsPending      *ebpf.MapSpec `ebpf:"dns_pending"`
 	FlowAppProto    *ebpf.MapSpec `ebpf:"flow_app_proto"`
+	FlowDns         *ebpf.MapSpec `ebpf:"flow_dns"`
+	FlowRtt         *ebpf.MapSpec `ebpf:"flow_rtt"`
 	PktCount        *ebpf.MapSpec `ebpf:"pkt_count"`
 	TcpRcvSeq       *ebpf.MapSpec `ebpf:"tcp_rcv_seq"`
 	TcpSendInflight *ebpf.MapSpec `ebpf:"tcp_send_inflight"`
@@ -224,7 +265,10 @@ func (o *kprobeObjects) Close() error {
 //
 // It can be passed to loadKprobeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type kprobeMaps struct {
+	DnsPending      *ebpf.Map `ebpf:"dns_pending"`
 	FlowAppProto    *ebpf.Map `ebpf:"flow_app_proto"`
+	FlowDns         *ebpf.Map `ebpf:"flow_dns"`
+	FlowRtt         *ebpf.Map `ebpf:"flow_rtt"`
 	PktCount        *ebpf.Map `ebpf:"pkt_count"`
 	TcpRcvSeq       *ebpf.Map `ebpf:"tcp_rcv_seq"`
 	TcpSendInflight *ebpf.Map `ebpf:"tcp_send_inflight"`
@@ -233,7 +277,10 @@ type kprobeMaps struct {
 
 func (m *kprobeMaps) Close() error {
 	return _KprobeClose(
+		m.DnsPending,
 		m.FlowAppProto,
+		m.FlowDns,
+		m.FlowRtt,
 		m.PktCount,
 		m.TcpRcvSeq,
 		m.TcpSendInflight,

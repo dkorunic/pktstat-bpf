@@ -33,21 +33,27 @@ process_cgroup_skb(struct __sk_buff *skb, __u8 dir) {
   void *data_end = (void *)(long)skb->data_end;
   __u64 pkt_len = skb->len;
 
+  // Socket first: its netns must be in the key before process_l3 runs the
+  // L7/DNS hooks, or a --netns filter would reject every flow there.
+  sockinfo *ski = NULL;
+  __u64 cookie = bpf_get_socket_cookie(skb);
+  // Cookie 0 = no socket; skip to avoid stale-entry hits.
+  if (likely(cookie != 0)) {
+    ski = bpf_map_lookup_elem(&sock_info, &cookie);
+    if (likely(ski)) {
+      pc.netns = ski->netns;
+    }
+  }
+
   // cgroup_skb sees the packet at L3; bypass the eth parse.
   statkey key;
   if (!process_l3(&pc, pc.data, data_end, bpf_ntohs(skb->protocol), &key)) {
     return;
   }
 
-  __u64 cookie = bpf_get_socket_cookie(skb);
-  // Cookie 0 = no socket; skip to avoid stale-entry hits.
-  if (likely(cookie != 0)) {
-    sockinfo *ski = bpf_map_lookup_elem(&sock_info, &cookie);
-    if (likely(ski)) {
-      key.pid = ski->pid;
-      key.netns = ski->netns;
-      __builtin_memcpy(key.comm, ski->comm, sizeof(key.comm));
-    }
+  if (likely(ski)) {
+    key.pid = ski->pid;
+    __builtin_memcpy(key.comm, ski->comm, sizeof(key.comm));
   }
 
   // Branch folded at load time via cgrpfs_magic.
@@ -58,7 +64,8 @@ process_cgroup_skb(struct __sk_buff *skb, __u8 dir) {
   }
 
   key.dir = dir;
-  update_val(&key, pkt_len);
+  update_val_flags(&key, pkt_len, pc.tcp_flags);
+  skb_record_srtt(skb, &key);
 }
 
 SEC("cgroup/sock_create")

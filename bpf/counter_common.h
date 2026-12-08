@@ -30,6 +30,11 @@ typedef struct statkey_t {
 typedef struct statvalue_t {
   __u64 packets;
   __u64 bytes;
+  // Union of the TCP flags seen (FIN 0x01 … CWR 0x80) in packet modes. Per
+  // CPU like the counters; userspace ORs the slots. 0 for KProbes, which
+  // sees sockets rather than segments.
+  __u8 tcp_flags;
+  __u8 _pad[7];
 } statvalue;
 
 // Per-CPU slots avoid cross-CPU atomic contention; userspace sums on read.
@@ -434,14 +439,226 @@ l7_store(const flowkey *fk, const __u8 *buf, __u32 peek_len, __u8 l4_proto) {
   bpf_map_update_elem(&flow_app_proto, fk, &app, BPF_NOEXIST);
 }
 
+// flowkey_of copies key's 5-tuple; the pad must stay zero (byte-wise keys).
+static inline __attribute__((always_inline)) void
+flowkey_of(const statkey *key, flowkey *fk) {
+  __builtin_memset(fk, 0, sizeof(*fk));
+  fk->srcip = key->srcip;
+  fk->dstip = key->dstip;
+  fk->src_port = key->src_port;
+  fk->dst_port = key->dst_port;
+  fk->proto = key->proto;
+}
+
+// annotate_ok gates every per-flow annotation map (RTT, DNS) like the L7
+// cachers: nothing under --aggregate, nothing for filtered-out flows.
+static inline __attribute__((always_inline)) bool
+annotate_ok(const statkey *key) {
+  return !aggregate_only && !(filter_enabled && !filter_match(key));
+}
+
+// Flow → smoothed TCP RTT in microseconds. A gauge: last writer wins, which
+// is the freshest estimate. Written in the orientation of the row being
+// counted; userspace falls back to the reverse key (TC ingress has no
+// socket, so only the egress rows write).
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, MAX_ENTRIES);
+  __type(key, flowkey);
+  __type(value, __u32);
+} flow_rtt SEC(".maps");
+
+// rtt_store records srtt_us (already unscaled) for key's flow; 0 means the
+// kernel has no sample yet. In-place store on a hit avoids an LRU update.
+static inline __attribute__((always_inline)) void
+rtt_store(const statkey *key, __u32 srtt_us) {
+  if (srtt_us == 0 || !annotate_ok(key)) {
+    return;
+  }
+
+  flowkey fk;
+  flowkey_of(key, &fk);
+
+  __u32 *cur = bpf_map_lookup_elem(&flow_rtt, &fk);
+  if (cur) {
+    if (*cur != srtt_us) {
+      *cur = srtt_us;
+    }
+    return;
+  }
+  bpf_map_update_elem(&flow_rtt, &fk, &srtt_us, BPF_ANY);
+}
+
+// DNS over UDP: queries leave a timestamp in dns_pending, keyed by the
+// client→server 5-tuple plus the DNS ID; the response consumes it and adds
+// the latency and rcode to flow_dns under the same 5-tuple.
+typedef struct dnskey_t {
+  struct in6_addr srcip;
+  struct in6_addr dstip;
+  __u16 src_port;
+  __u16 dst_port;
+  __u16 id;
+  __u8 proto;
+  __u8 _pad;
+} dnskey;
+
+typedef struct dnsinfo_t {
+  __u64 latency_sum_ns; // over `matched` responses
+  __u32 responses;
+  __u32 matched; // responses whose query was seen
+  __u32 errors;  // responses with rcode != NOERROR
+  __u8 rcode;    // of the latest response
+  __u8 _pad[3];
+} dnsinfo;
+
+// Outstanding queries are short-lived; LRU sheds the unanswered ones.
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, DNS_PENDING_ENTRIES);
+  __type(key, dnskey);
+  __type(value, __u64);
+} dns_pending SEC(".maps");
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, MAX_ENTRIES);
+  __type(key, flowkey);
+  __type(value, dnsinfo);
+} flow_dns SEC(".maps");
+
+// dns_track handles one DNS message given its 12-byte header. Orientation
+// comes from the ports, not the direction: the port-53 end is the server.
+// That keeps one key for both directions in every mode — KProbes UDP rows
+// are always remote→local, so a QR-based flip would not line up.
+//
+// noinline: called from both IP versions in every packet program; key and
+// hdr are stack pointers, which may cross a BPF-to-BPF call.
+static __attribute__((noinline)) void dns_track(const statkey *key,
+                                                const __u8 *hdr) {
+  if (!annotate_ok(key)) {
+    return;
+  }
+
+  bool rev = key->src_port == DNS_PORT && key->dst_port != DNS_PORT;
+  dnskey dk;
+  __builtin_memset(&dk, 0, sizeof(dk));
+  dk.srcip = rev ? key->dstip : key->srcip;
+  dk.dstip = rev ? key->srcip : key->dstip;
+  dk.src_port = rev ? key->dst_port : key->src_port;
+  dk.dst_port = rev ? key->src_port : key->dst_port;
+  dk.proto = key->proto;
+  dk.id = ((__u16)hdr[0] << 8) | hdr[1];
+
+  __u64 now = bpf_ktime_get_ns();
+  if (!(hdr[2] & 0x80)) { // QR clear: query (a retry restarts the clock)
+    bpf_map_update_elem(&dns_pending, &dk, &now, BPF_ANY);
+    return;
+  }
+
+  __u64 latency = 0;
+  __u64 *sent = bpf_map_lookup_elem(&dns_pending, &dk);
+  if (sent) {
+    latency = now > *sent ? now - *sent : 1;
+    bpf_map_delete_elem(&dns_pending, &dk);
+  }
+
+  flowkey fk;
+  __builtin_memset(&fk, 0, sizeof(fk));
+  fk.srcip = dk.srcip;
+  fk.dstip = dk.dstip;
+  fk.src_port = dk.src_port;
+  fk.dst_port = dk.dst_port;
+  fk.proto = dk.proto;
+
+  dnsinfo *di = bpf_map_lookup_elem(&flow_dns, &fk);
+  if (!di) {
+    dnsinfo zero = {};
+    bpf_map_update_elem(&flow_dns, &fk, &zero, BPF_NOEXIST);
+    di = bpf_map_lookup_elem(&flow_dns, &fk);
+    if (!di) {
+      return;
+    }
+  }
+
+  __u8 rcode = hdr[3] & 0x0f;
+  __sync_fetch_and_add(&di->responses, 1);
+  if (rcode != 0) {
+    __sync_fetch_and_add(&di->errors, 1);
+  }
+  if (latency) {
+    __sync_fetch_and_add(&di->matched, 1);
+    __sync_fetch_and_add(&di->latency_sum_ns, latency);
+  }
+  di->rcode = rcode;
+}
+
 // pkt_ctx carries what the L7 slow path needs through the always_inline
 // parse chain. skb is NULL under XDP, which has no bpf_skb_load_bytes; the
 // branch then folds away. data is the packet start that skb_load_bytes
 // offsets are relative to (L2 under TC, L3 under cgroup_skb).
+//
+// netns goes into the key before the L7/DNS hooks run, so a --netns filter
+// sees it there too; tcp_flags carries the parsed flags out to update_val.
 typedef struct pkt_ctx_t {
   struct __sk_buff *skb;
   void *data;
+  __u32 netns;
+  __u8 tcp_flags;
 } pkt_ctx;
+
+// peek_payload copies len bytes at payload: direct access when linear,
+// bpf_skb_load_bytes for fragments (TC/cgroup only; XDP has no skb).
+// always_inline: packet pointers cannot cross a BPF-to-BPF call.
+static inline __attribute__((always_inline)) bool
+peek_payload(const pkt_ctx *pc, void *payload, void *data_end, __u8 *buf,
+             __u32 len) {
+  if (payload + len <= data_end) {
+    __builtin_memcpy(buf, payload, len);
+    return true;
+  }
+  return pc->skb &&
+         bpf_skb_load_bytes(pc->skb, (__u32)(payload - pc->data), buf, len) ==
+             0;
+}
+
+// dns_peek feeds a UDP port-53 datagram's header to dns_track. Bounded by
+// the IP-declared length like detect_and_cache_l7, so padding never parses.
+static inline __attribute__((always_inline)) void
+dns_peek(const pkt_ctx *pc, void *transport, void *data_end, __u32 l4_len,
+         const statkey *key) {
+  if ((key->src_port != DNS_PORT && key->dst_port != DNS_PORT) ||
+      l4_len < sizeof(struct udphdr) + DNS_HDR_LEN) {
+    return;
+  }
+
+  __u8 hdr[DNS_HDR_LEN];
+  if (peek_payload(pc, transport + sizeof(struct udphdr), data_end, hdr,
+                   DNS_HDR_LEN)) {
+    dns_track(key, hdr);
+  }
+}
+
+// skb_record_srtt stores the RTT of the TCP socket that owns skb. Egress
+// and cgroup_skb carry the socket; TC ingress runs before socket lookup, so
+// skb->sk is NULL there and the reverse row's entry serves instead.
+// CO-RE guard: bpf_tcp_sock needs 5.1, and cgroup mode loads on older.
+static inline __attribute__((always_inline)) void
+skb_record_srtt(struct __sk_buff *skb, const statkey *key) {
+  if (key->proto != IPPROTO_TCP ||
+      !bpf_core_enum_value_exists(enum bpf_func_id, BPF_FUNC_tcp_sock)) {
+    return;
+  }
+
+  struct bpf_sock *sk = skb->sk;
+  if (!sk) {
+    return;
+  }
+
+  struct bpf_tcp_sock *tp = bpf_tcp_sock(sk);
+  if (tp) {
+    rtt_store(key, tp->srtt_us >> 3);
+  }
+}
 
 // detect_and_cache_l7 fills flow_app_proto for the flow described by `key`.
 // Called from process_ip4/process_ip6 in the TCP/UDP cases. `transport`
@@ -478,22 +695,11 @@ detect_and_cache_l7(const pkt_ctx *pc, void *transport, void *data_end,
   void *payload = transport + l4_hdr_len;
   __u8 buf[L7_PEEK_LEN] = {};
 
-  if (full) {
-    if (payload + L7_PEEK_LEN <= data_end) {
-      __builtin_memcpy(buf, payload, L7_PEEK_LEN);
-    } else if (!pc->skb ||
-               bpf_skb_load_bytes(pc->skb, (__u32)(payload - pc->data), buf,
-                                  L7_PEEK_LEN) != 0) {
-      return;
-    }
-  } else {
-    if (payload + L7_SHORT_PEEK_LEN <= data_end) {
-      __builtin_memcpy(buf, payload, L7_SHORT_PEEK_LEN);
-    } else if (!pc->skb ||
-               bpf_skb_load_bytes(pc->skb, (__u32)(payload - pc->data), buf,
-                                  L7_SHORT_PEEK_LEN) != 0) {
-      return;
-    }
+  // Two constant-size calls rather than one with a variable length: the
+  // memcpy / skb_load_bytes size must be a verifier-known constant.
+  if (full ? !peek_payload(pc, payload, data_end, buf, L7_PEEK_LEN)
+           : !peek_payload(pc, payload, data_end, buf, L7_SHORT_PEEK_LEN)) {
+    return;
   }
 
   l7_store(&fk, buf, full ? L7_PEEK_LEN : L7_SHORT_PEEK_LEN, l4_proto);
@@ -697,7 +903,7 @@ parse_arp(void *l3, void *data_end, statkey *key) {
 }
 
 static inline __attribute__((always_inline)) int
-process_ip4(const pkt_ctx *pc, struct iphdr *ip4, void *data_end,
+process_ip4(pkt_ctx *pc, struct iphdr *ip4, void *data_end,
             statkey *key) {
   if (unlikely((void *)ip4 + sizeof(*ip4) > data_end)) {
     return NOK;
@@ -738,6 +944,7 @@ process_ip4(const pkt_ctx *pc, struct iphdr *ip4, void *data_end,
     }
     key->src_port = bpf_ntohs(tcp->source);
     key->dst_port = bpf_ntohs(tcp->dest);
+    pc->tcp_flags = ((__u8 *)tcp)[13]; // CWR ECE URG ACK PSH RST SYN FIN
 
     // doff is the TCP data offset in 32-bit words; <5 is malformed.
     __u8 doff = tcp->doff;
@@ -756,6 +963,7 @@ process_ip4(const pkt_ctx *pc, struct iphdr *ip4, void *data_end,
     key->dst_port = bpf_ntohs(udp->dest);
     detect_and_cache_l7(pc, transport, data_end, IPPROTO_UDP,
                         (__u32)sizeof(*udp), l4_len, key);
+    dns_peek(pc, transport, data_end, l4_len, key);
     break;
   }
   case IPPROTO_ICMP: {
@@ -778,7 +986,7 @@ process_ip4(const pkt_ctx *pc, struct iphdr *ip4, void *data_end,
 }
 
 static inline __attribute__((always_inline)) int
-process_ip6(const pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
+process_ip6(pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
             statkey *key) {
   if (unlikely((void *)ip6 + sizeof(*ip6) > data_end)) {
     return NOK;
@@ -842,6 +1050,7 @@ process_ip6(const pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
     }
     key->src_port = bpf_ntohs(tcp->source);
     key->dst_port = bpf_ntohs(tcp->dest);
+    pc->tcp_flags = ((__u8 *)tcp)[13]; // CWR ECE URG ACK PSH RST SYN FIN
 
     __u8 doff = tcp->doff;
     if (likely(doff >= 5)) {
@@ -859,6 +1068,7 @@ process_ip6(const pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
     key->dst_port = bpf_ntohs(udp->dest);
     detect_and_cache_l7(pc, transport, data_end, IPPROTO_UDP,
                         (__u32)sizeof(*udp), l4_len, key);
+    dns_peek(pc, transport, data_end, l4_len, key);
     break;
   }
   case IPPROTO_ICMPV6: {
@@ -880,8 +1090,10 @@ process_ip6(const pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
   return OK;
 }
 
-static inline __attribute__((always_inline)) void update_val(statkey *key,
-                                                             size_t size) {
+// update_val_flags counts one packet of size bytes for key, ORing tcp_flags
+// into the row (0 where no TCP header was parsed).
+static inline __attribute__((always_inline)) void
+update_val_flags(statkey *key, size_t size, __u8 tcp_flags) {
   // Folded at load time when no --host/--port/--proto filter is set.
   if (filter_enabled && !filter_match(key)) {
     return;
@@ -909,23 +1121,30 @@ static inline __attribute__((always_inline)) void update_val(statkey *key,
   if (likely(val)) {
     val->packets += 1;
     val->bytes += size;
+    val->tcp_flags |= tcp_flags;
     return;
   }
 
   // Lost BPF_NOEXIST race: += on this CPU's zeroed slot still sums correctly.
-  statvalue initval = {.packets = 1, .bytes = size};
+  statvalue initval = {.packets = 1, .bytes = size, .tcp_flags = tcp_flags};
   if (unlikely(bpf_map_update_elem(&pkt_count, key, &initval, BPF_NOEXIST) !=
                0)) {
     val = (statvalue *)bpf_map_lookup_elem(&pkt_count, key);
     if (val) {
       val->packets += 1;
       val->bytes += size;
+      val->tcp_flags |= tcp_flags;
     }
   }
 }
 
+static inline __attribute__((always_inline)) void update_val(statkey *key,
+                                                             size_t size) {
+  update_val_flags(key, size, 0);
+}
+
 static inline __attribute__((always_inline)) bool
-process_l3(const pkt_ctx *pc, void *l3, void *data_end, __u16 proto_host,
+process_l3(pkt_ctx *pc, void *l3, void *data_end, __u16 proto_host,
            statkey *key) {
   // Skip the memset for non-IP traffic.
   if (proto_host != ETH_P_IP && proto_host != ETH_P_IPV6) {
@@ -933,6 +1152,7 @@ process_l3(const pkt_ctx *pc, void *l3, void *data_end, __u16 proto_host,
   }
 
   __builtin_memset(key, 0, sizeof(*key));
+  key->netns = pc->netns;
 
   if (proto_host == ETH_P_IP) {
     return process_ip4(pc, (struct iphdr *)l3, data_end, key) == OK;
@@ -941,7 +1161,7 @@ process_l3(const pkt_ctx *pc, void *l3, void *data_end, __u16 proto_host,
 }
 
 static inline __attribute__((always_inline)) void
-process_eth(const pkt_ctx *pc, void *data_end, __u64 pkt_len, __u8 dir) {
+process_eth(pkt_ctx *pc, void *data_end, __u64 pkt_len, __u8 dir) {
   void *data = pc->data;
   struct ethhdr *eth = data;
 
@@ -981,7 +1201,12 @@ process_eth(const pkt_ctx *pc, void *data_end, __u64 pkt_len, __u8 dir) {
   }
 
   key.dir = dir;
-  update_val(&key, pkt_len);
+  update_val_flags(&key, pkt_len, pc->tcp_flags);
+
+  // NULL under XDP (no socket there): the branch folds away.
+  if (pc->skb) {
+    skb_record_srtt(pc->skb, &key);
+  }
 }
 
 static inline __attribute__((always_inline)) void

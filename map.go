@@ -32,11 +32,6 @@ type batchBuffers struct {
 	values []tcStatvalue
 }
 
-type l7BatchBuffers struct {
-	keys   []tcFlowkey
-	values []uint8
-}
-
 var (
 	haveBatchMapSupport      bool
 	mapMaxEntries            uint32
@@ -44,14 +39,24 @@ var (
 	checkBatchMapSupportOnce sync.Once
 	possibleCPUsOnce         sync.Once
 
-	batchPool   sync.Pool
-	l7BatchPool sync.Pool
+	batchPool sync.Pool
 
 	// netnsNames names namespaces for addStats; refreshed per listMap call.
 	netnsNames map[uint32]string
 
-	// flowAppProtoReuse is reused across readFlowAppProto calls; processMap serializes access.
-	flowAppProtoReuse map[tcFlowkey]uint8
+	// Per-flow annotation maps, set by run for the modes that write them
+	// (nil otherwise), and their per-read snapshots. flow_app_proto is
+	// passed to listMap instead, for historical reasons.
+	flowRTTMap, flowDNSMap, natMap *ebpf.Map
+
+	appProtoSnap flowSnapshot[tcFlowkey, uint8]
+	rttSnap      flowSnapshot[tcFlowkey, uint32]
+	dnsSnap      flowSnapshot[tcFlowkey, tcDnsinfo]
+	natSnap      flowSnapshot[natFlowkey, natNatval]
+
+	// listMapMu serializes listMap: it fills the package-level snapshots
+	// above, and the TUI or CLI reader can race a --metrics scrape.
+	listMapMu sync.Mutex
 
 	// commIntern dedupes comm strings; never pruned, bounded by distinct names seen.
 	commIntern   = make(map[[16]int8]string)
@@ -146,6 +151,7 @@ func sumPerCPUValue(perCPU []tcStatvalue) tcStatvalue {
 	for i := range perCPU {
 		sum.Packets += perCPU[i].Packets
 		sum.Bytes += perCPU[i].Bytes
+		sum.TcpFlags |= perCPU[i].TcpFlags
 	}
 
 	return sum
@@ -182,6 +188,9 @@ func checkBatchMapSupport(m *ebpf.Map) bool {
 //
 // listMap is safe to call concurrently.
 func listMap(m *ebpf.Map, l7 *ebpf.Map, start time.Time, buf []statEntry) ([]statEntry, error) {
+	listMapMu.Lock()
+	defer listMapMu.Unlock()
+
 	checkBatchMapSupportOnce.Do(func() {
 		// Resolve before allocating per-CPU value buffers.
 		resolvePossibleCPUs()
@@ -195,21 +204,16 @@ func listMap(m *ebpf.Map, l7 *ebpf.Map, start time.Time, buf []statEntry) ([]sta
 			},
 		}
 
-		l7BatchPool = sync.Pool{
-			New: func() any {
-				return &l7BatchBuffers{
-					keys:   make([]tcFlowkey, batchSize),
-					values: make([]uint8, batchSize),
-				}
-			},
-		}
-
 		haveBatchMapSupport = checkBatchMapSupport(m)
 		mapMaxEntries = m.MaxEntries()
 	})
 
 	appProtoByFlow := readFlowAppProto(l7)
 	netnsNames = readNetnsNames()
+
+	rttSnap.read(flowRTTMap)
+	dnsSnap.read(flowDNSMap)
+	natSnap.read(natMap)
 
 	if haveBatchMapSupport {
 		return listMapBatch(m, appProtoByFlow, start, buf)
@@ -320,17 +324,11 @@ func listMapIterate(m *ebpf.Map, appProtoByFlow map[tcFlowkey]uint8, start time.
 //   - []statEntry: the updated slice of statEntry objects
 func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow map[tcFlowkey]uint8, dur float64) []statEntry {
 	fk := statkeyToFlowkey(key)
+	rev := reverseFlowkey(fk)
 	proto, found := appProtoByFlow[fk]
 
 	// L7 may be cached on the opposite kprobe direction; try reverse on TCP miss.
 	if !found && (key.Proto == protoTCPNum || key.Proto == protoTCPRetx) {
-		rev := tcFlowkey{
-			Srcip:   fk.Dstip,
-			Dstip:   fk.Srcip,
-			SrcPort: fk.DstPort,
-			DstPort: fk.SrcPort,
-			Proto:   fk.Proto,
-		}
 		proto = appProtoByFlow[rev]
 	}
 
@@ -357,10 +355,57 @@ func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow 
 		Pid:       pid,
 		Comm:      internComm(key.Comm),
 		CGroup:    cGroupToPath(key.Cgroupid),
+		TCPFlags:  val.TcpFlags,
 		cgroupID:  key.Cgroupid,
 	})
 
+	annotate(&stats[len(stats)-1], fk, rev)
+
 	return stats
+}
+
+// annotate joins the per-flow annotation snapshots onto e. Each map is
+// written in one orientation only (RTT by whichever side owns a socket, DNS
+// client→server, NAT both but replies only via reversal), so every lookup
+// falls back to the reverse key.
+func annotate(e *statEntry, fk, rev tcFlowkey) {
+	if rtt, ok := lookupEither(rttSnap.m, fk, rev); ok {
+		e.SRTTUs = rtt
+	}
+
+	if di, ok := lookupEither(dnsSnap.m, fk, rev); ok && di.Responses > 0 {
+		e.DNSResponses, e.DNSErrors = di.Responses, di.Errors
+		e.DNSRcode = dnsRcodeName(di.Rcode)
+
+		if di.Matched > 0 {
+			e.DNSLatencyUs = di.LatencySumNs / uint64(di.Matched) / uint64(time.Microsecond)
+		}
+	}
+
+	if v, ok := natSnap.m[natFlowkey(fk)]; ok {
+		e.NatSrcIP, e.NatDstIP = bytesToAddr(v.Srcip.In6U.U6Addr8), bytesToAddr(v.Dstip.In6U.U6Addr8)
+		e.NatSrcPort, e.NatDstPort = v.SrcPort, v.DstPort
+	} else if v, ok := natSnap.m[natFlowkey(rev)]; ok {
+		// A reply-direction row: the stored translation, reversed.
+		e.NatSrcIP, e.NatDstIP = bytesToAddr(v.Dstip.In6U.U6Addr8), bytesToAddr(v.Srcip.In6U.U6Addr8)
+		e.NatSrcPort, e.NatDstPort = v.DstPort, v.SrcPort
+	}
+}
+
+// lookupEither returns m[fk], else m[rev].
+func lookupEither[V any](m map[tcFlowkey]V, fk, rev tcFlowkey) (V, bool) { //nolint:ireturn // V is a concrete map value type
+	if v, ok := m[fk]; ok {
+		return v, true
+	}
+
+	v, ok := m[rev]
+
+	return v, ok
+}
+
+// reverseFlowkey swaps the two ends of fk.
+func reverseFlowkey(fk tcFlowkey) tcFlowkey {
+	return tcFlowkey{Srcip: fk.Dstip, Dstip: fk.Srcip, SrcPort: fk.DstPort, DstPort: fk.SrcPort, Proto: fk.Proto}
 }
 
 // readFlowAppProto loads the entire flow_app_proto map into a Go map keyed
@@ -368,35 +413,49 @@ func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow 
 // abort, returns whatever was read before the abort (callers treat a partial
 // or empty map the same — affected entries get AppProto = "" / unknown).
 func readFlowAppProto(m *ebpf.Map) map[tcFlowkey]uint8 {
+	return appProtoSnap.read(m)
+}
+
+// flowSnapshot holds one read of a flow-keyed annotation map, plus the batch
+// buffers, all reused across reads (callers hold listMapMu).
+type flowSnapshot[K comparable, V any] struct {
+	m      map[K]V
+	keys   []K
+	values []V
+}
+
+// read replaces the snapshot with m's contents; with a nil m (a mode that
+// does not write this map) the snapshot is nil and every lookup misses.
+func (s *flowSnapshot[K, V]) read(m *ebpf.Map) map[K]V {
 	if m == nil {
+		s.m = nil
+
 		return nil
 	}
 
-	out := flowAppProtoReuse
-	if out == nil {
-		out = make(map[tcFlowkey]uint8)
+	if s.m == nil {
+		s.m = make(map[K]V)
 	} else {
-		clear(out)
+		clear(s.m)
 	}
 
 	if haveBatchMapSupport {
-		readFlowAppProtoBatch(m, out)
+		if s.keys == nil {
+			s.keys, s.values = make([]K, batchSize), make([]V, batchSize)
+		}
+
+		readFlowMapBatch(m, s.m, s.keys, s.values)
 	} else {
-		readFlowAppProtoIter(m, out)
+		readFlowMapIter(m, s.m)
 	}
 
-	flowAppProtoReuse = out
-
-	return out
+	return s.m
 }
 
-func readFlowAppProtoBatch(m *ebpf.Map, out map[tcFlowkey]uint8) {
-	batch := l7BatchPool.Get().(*l7BatchBuffers) //nolint:forcetypeassert
-	defer l7BatchPool.Put(batch)
-
-	keys := batch.keys
-	values := batch.values
-
+// readFlowMapBatch copies a flowkey-keyed map into out with batch lookups,
+// using keys/values as the batch buffers. Errors are logged, never fatal:
+// a partial read only leaves some rows without the annotation.
+func readFlowMapBatch[K comparable, V any](m *ebpf.Map, out map[K]V, keys []K, values []V) {
 	var cursor ebpf.MapBatchCursor
 
 	for {
@@ -407,23 +466,20 @@ func readFlowAppProtoBatch(m *ebpf.Map, out map[tcFlowkey]uint8) {
 		}
 
 		if err != nil {
-			if errors.Is(err, ebpf.ErrKeyNotExist) {
-				break
+			if !errors.Is(err, ebpf.ErrKeyNotExist) && !errors.Is(err, ebpf.ErrIterationAborted) {
+				log.Printf("%s map: unexpected batch error: %v", m.String(), err)
 			}
 
-			if !errors.Is(err, ebpf.ErrIterationAborted) {
-				log.Printf("flow_app_proto map: unexpected batch error: %v", err)
-			}
-
-			break
+			return
 		}
 	}
 }
 
-func readFlowAppProtoIter(m *ebpf.Map, out map[tcFlowkey]uint8) {
+// readFlowMapIter is readFlowMapBatch for kernels without batch lookups.
+func readFlowMapIter[K comparable, V any](m *ebpf.Map, out map[K]V) {
 	var (
-		k tcFlowkey
-		v uint8
+		k K
+		v V
 	)
 
 	iter := m.Iterate()
@@ -431,10 +487,8 @@ func readFlowAppProtoIter(m *ebpf.Map, out map[tcFlowkey]uint8) {
 		out[k] = v
 	}
 
-	// Iteration aborts are non-fatal; surface other errors for visibility.
-	err := iter.Err()
-	if err != nil && !errors.Is(err, ebpf.ErrIterationAborted) {
-		log.Printf("flow_app_proto map: unexpected iteration error: %v", err)
+	if err := iter.Err(); err != nil && !errors.Is(err, ebpf.ErrIterationAborted) {
+		log.Printf("%s map: unexpected iteration error: %v", m.String(), err)
 	}
 }
 

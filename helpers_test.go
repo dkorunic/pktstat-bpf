@@ -206,3 +206,25 @@ func TestBytesToAddr(t *testing.T) {
 		}
 	}
 }
+
+func TestTCPFlagsString(t *testing.T) {
+	t.Parallel()
+
+	for flags, want := range map[uint8]string{
+		0: "", 0x02: "SYN", 0x12: "SYN|ACK", 0x11: "FIN|ACK", 0x04: "RST", 0xff: "FIN|SYN|RST|PSH|ACK|URG|ECE|CWR",
+	} {
+		if got := tcpFlagsString(flags); got != want {
+			t.Errorf("tcpFlagsString(%#x) = %q, want %q", flags, got, want)
+		}
+	}
+}
+
+func TestDNSRcodeName(t *testing.T) {
+	t.Parallel()
+
+	for rcode, want := range map[uint8]string{0: "NOERROR", 2: "SERVFAIL", 3: "NXDOMAIN", 10: "NOTZONE", 15: "RCODE15"} {
+		if got := dnsRcodeName(rcode); got != want {
+			t.Errorf("dnsRcodeName(%d) = %q, want %q", rcode, got, want)
+		}
+	}
+}

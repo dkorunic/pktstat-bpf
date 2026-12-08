@@ -241,3 +241,41 @@ func findFirstEtherIface() string {
 
 	return defaultIface
 }
+
+// dnsRcodeNames are the RFC 1035 / RFC 2136 response codes that fit the
+// header's 4-bit field.
+var dnsRcodeNames = [...]string{
+	"NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED",
+	"YXDOMAIN", "YXRRSET", "NXRRSET", "NOTAUTH", "NOTZONE",
+}
+
+// dnsRcodeName names a DNS response code, falling back to RCODE<n>.
+func dnsRcodeName(rcode uint8) string {
+	if int(rcode) < len(dnsRcodeNames) {
+		return dnsRcodeNames[rcode]
+	}
+
+	return "RCODE" + strconv.Itoa(int(rcode))
+}
+
+// tcpFlagNames is indexed by bit position in the TCP flags byte.
+var tcpFlagNames = [...]string{"FIN", "SYN", "RST", "PSH", "ACK", "URG", "ECE", "CWR"}
+
+// tcpFlagsString renders a TCP flags byte as "SYN|ACK"; "" for none.
+func tcpFlagsString(flags uint8) string {
+	var sb strings.Builder
+
+	for i, name := range tcpFlagNames {
+		if flags&(1<<i) == 0 {
+			continue
+		}
+
+		if sb.Len() > 0 {
+			sb.WriteByte('|')
+		}
+
+		sb.WriteString(name)
+	}
+
+	return sb.String()
+}

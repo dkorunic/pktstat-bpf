@@ -92,5 +92,10 @@
 // A short peek can confirm a signature but never caches UNKNOWN (l7_store).
 #define L7_SHORT_PEEK_LEN 8
 
+// DNS tracking: server port, header size, and outstanding-query capacity.
+#define DNS_PORT 53
+#define DNS_HDR_LEN 12
+#define DNS_PENDING_ENTRIES 16384
+
 #define likely(x) __builtin_expect(!!(x), 1)
 #define unlikely(x) __builtin_expect(!!(x), 0)

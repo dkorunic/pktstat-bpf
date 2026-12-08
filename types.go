@@ -13,8 +13,17 @@ import (
 )
 
 type statEntry struct {
-	SrcIP    netip.Addr `json:"srcIp"`
-	DstIP    netip.Addr `json:"dstIp"`
+	SrcIP netip.Addr `json:"srcIp"`
+	DstIP netip.Addr `json:"dstIp"`
+
+	// Time stamps --interval reports (the end of the interval); zero and
+	// omitted otherwise.
+	Time time.Time `json:"time,omitzero"`
+
+	// The flow's other side of a NAT (--nat): post-translation addresses
+	// for a pre-NAT row, pre-translation ones for a post-NAT row.
+	NatSrcIP netip.Addr `json:"natSrcIp,omitzero"`
+	NatDstIP netip.Addr `json:"natDstIp,omitzero"`
 	Proto    string     `json:"proto"`
 	Comm     string     `json:"comm,omitempty"`
 	CGroup   string     `json:"cgroup,omitempty"`
@@ -22,24 +31,40 @@ type statEntry struct {
 	Dir      string     `json:"dir,omitempty"`
 	Reason   string     `json:"dropReason,omitempty"` // --drops only
 
-	// Time stamps --interval reports (the end of the interval); zero and
-	// omitted otherwise.
-	Time time.Time `json:"time,omitzero"`
-
 	// NetnsName is the /run/netns name of Netns, when it has one.
-	NetnsName string  `json:"netnsName,omitempty"`
-	Bytes     uint64  `json:"bytes"`
-	Packets   uint64  `json:"packets"`
-	Bitrate   float64 `json:"bitrate"`
-	Pid       int32   `json:"pid,omitempty"`
-	Netns     uint32  `json:"netns,omitempty"` // namespace inode; 0 in TC/XDP
-	SrcPort   uint16  `json:"srcPort"`
-	DstPort   uint16  `json:"dstPort"`
+	NetnsName string `json:"netnsName,omitempty"`
+
+	// DNS over UDP, for flows to or from port 53: responses seen, those with
+	// a non-zero rcode, the latest rcode, and the mean query→response time
+	// over responses whose query was also seen (0 = none matched).
+	DNSRcode     string  `json:"dnsRcode,omitempty"`
+	Bytes        uint64  `json:"bytes"`
+	Packets      uint64  `json:"packets"`
+	Bitrate      float64 `json:"bitrate"`
+	DNSLatencyUs uint64  `json:"dnsLatencyUs,omitempty"`
 
 	// cgroupID is the raw id behind CGroup. Flow identity across snapshots
 	// (flowDeltas) keys on it rather than on CGroup, whose text can change
 	// from the "cgroup-id: N" placeholder to the real path once resolved.
 	cgroupID uint64
+	Pid      int32  `json:"pid,omitempty"`
+	Netns    uint32 `json:"netns,omitempty"` // namespace inode; 0 in TC/XDP
+	// SRTTUs is the flow's smoothed TCP RTT in microseconds, as last seen
+	// by the kernel (TCP in KProbes, TC and cgroup modes; 0 = no sample).
+	SRTTUs uint32 `json:"srttUs,omitempty"`
+
+	DNSResponses uint32 `json:"dnsResponses,omitempty"`
+	DNSErrors    uint32 `json:"dnsErrors,omitempty"`
+
+	NatSrcPort uint16 `json:"natSrcPort,omitempty"`
+	NatDstPort uint16 `json:"natDstPort,omitempty"`
+
+	SrcPort uint16 `json:"srcPort"`
+	DstPort uint16 `json:"dstPort"`
+
+	// TCPFlags is the union of TCP flags seen (packet modes only); JSON
+	// renders it by name in MarshalJSON.
+	TCPFlags uint8 `json:"-"`
 }
 
 type kprobeHook struct {

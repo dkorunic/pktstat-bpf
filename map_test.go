@@ -277,6 +277,114 @@ func TestAddStatsReverseDirectionTCPRetransmit(t *testing.T) {
 	}
 }
 
+// SRTT is found under the row's own key or, failing that, the reverse one
+// (TC ingress rows), and a retransmit row shares its send row's entry.
+func TestAddStatsSRTT(t *testing.T) { //nolint:paralleltest // sets the package-level rttByFlow
+	local := netip.MustParseAddr("10.0.0.1")
+	remote := netip.MustParseAddr("8.8.8.8")
+
+	saved := rttSnap.m
+	t.Cleanup(func() { rttSnap.m = saved })
+
+	rttSnap.m = map[tcFlowkey]uint32{
+		mkTcFlowkey(local, remote, 60000, 443, protoTCPNum): 1234,
+		mkTcFlowkey(remote, local, 443, 60000, protoTCPNum): 1250,
+		mkTcFlowkey(local, remote, 60003, 443, protoTCPNum): 999, // egress only
+	}
+
+	val := tcStatvalue{Packets: 1, Bytes: 64}
+
+	for _, tc := range []struct {
+		name string
+		key  tcStatkey
+		want uint32
+	}{
+		{"send", mkTcStatkey(local, remote, 60000, 443, protoTCPNum), 1234},
+		{"receive", mkTcStatkey(remote, local, 443, 60000, protoTCPNum), 1250},
+		{"retransmit", mkTcStatkey(local, remote, 60000, 443, protoTCPRetx), 1234},
+		{"unknown flow", mkTcStatkey(local, remote, 60001, 443, protoTCPNum), 0},
+		{"ingress via reverse", mkTcStatkey(remote, local, 443, 60003, protoTCPNum), 999},
+	} {
+		if got := addStats(nil, tc.key, val, nil, 1.0)[0].SRTTUs; got != tc.want {
+			t.Errorf("%s: SRTTUs = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// DNS info is stored client→server; both rows of the exchange get it, with
+// the mean latency over matched responses only.
+func TestAddStatsDNS(t *testing.T) { //nolint:paralleltest // sets the package-level dnsSnap
+	client := netip.MustParseAddr("10.0.0.1")
+	server := netip.MustParseAddr("10.0.0.53")
+
+	saved := dnsSnap.m
+	t.Cleanup(func() { dnsSnap.m = saved })
+
+	dnsSnap.m = map[tcFlowkey]tcDnsinfo{
+		mkTcFlowkey(client, server, 40000, 53, 17): {
+			LatencySumNs: 3_000_000, Matched: 2, Responses: 3, Errors: 1, Rcode: 3,
+		},
+	}
+
+	val := tcStatvalue{Packets: 1, Bytes: 64}
+
+	for _, key := range []tcStatkey{
+		mkTcStatkey(client, server, 40000, 53, 17), // query row
+		mkTcStatkey(server, client, 53, 40000, 17), // response row
+	} {
+		e := addStats(nil, key, val, nil, 1.0)[0]
+		if e.DNSResponses != 3 || e.DNSErrors != 1 || e.DNSRcode != dnsRcodeName(3) || e.DNSLatencyUs != 1500 {
+			t.Errorf("%v:%d: got responses=%d errors=%d rcode=%q latency=%dus, want 3/1/NXDOMAIN/1500us",
+				e.SrcIP, e.SrcPort, e.DNSResponses, e.DNSErrors, e.DNSRcode, e.DNSLatencyUs)
+		}
+	}
+}
+
+// NAT entries are joined forward as stored and, for reply rows, reversed.
+func TestAddStatsNAT(t *testing.T) { //nolint:paralleltest // sets the package-level natSnap
+	client := netip.MustParseAddr("192.0.2.10")
+	vip := netip.MustParseAddr("198.51.100.1")
+	pod := netip.MustParseAddr("10.244.0.7")
+
+	saved := natSnap.m
+	t.Cleanup(func() { natSnap.m = saved })
+
+	var v natNatval
+
+	v.Srcip.In6U.U6Addr8, v.Dstip.In6U.U6Addr8 = client.As16(), pod.As16()
+	v.SrcPort, v.DstPort = 50000, 8080
+
+	natSnap.m = map[natFlowkey]natNatval{natFlowkey(mkTcFlowkey(client, vip, 50000, 80, 6)): v}
+
+	val := tcStatvalue{Packets: 1, Bytes: 64}
+
+	fwd := addStats(nil, mkTcStatkey(client, vip, 50000, 80, 6), val, nil, 1.0)[0]
+	if fwd.NatSrcIP != client || fwd.NatDstIP != pod || fwd.NatSrcPort != 50000 || fwd.NatDstPort != 8080 {
+		t.Errorf("forward: nat = %v:%d -> %v:%d, want %v:50000 -> %v:8080",
+			fwd.NatSrcIP, fwd.NatSrcPort, fwd.NatDstIP, fwd.NatDstPort, client, pod)
+	}
+
+	back := addStats(nil, mkTcStatkey(vip, client, 80, 50000, 6), val, nil, 1.0)[0]
+	if back.NatSrcIP != pod || back.NatDstIP != client || back.NatSrcPort != 8080 || back.NatDstPort != 50000 {
+		t.Errorf("reply: nat = %v:%d -> %v:%d, want %v:8080 -> %v:50000",
+			back.NatSrcIP, back.NatSrcPort, back.NatDstIP, back.NatDstPort, pod, client)
+	}
+
+	if none := addStats(nil, mkTcStatkey(client, vip, 50001, 80, 6), val, nil, 1.0)[0]; none.NatSrcIP.IsValid() {
+		t.Errorf("unrelated flow got a NAT annotation: %v", none.NatSrcIP)
+	}
+}
+
+// TCP flags are a union, so per-CPU slots collapse with OR, not +.
+func TestSumPerCPUValueORsTCPFlags(t *testing.T) {
+	t.Parallel()
+
+	got := sumPerCPUValue([]tcStatvalue{{Packets: 1, TcpFlags: 0x02}, {Packets: 2, TcpFlags: 0x12}, {Packets: 1}})
+	if got.Packets != 4 || got.TcpFlags != 0x12 {
+		t.Errorf("sum = %d packets, flags %#x; want 4, 0x12", got.Packets, got.TcpFlags)
+	}
+}
+
 func TestAddStatsNoReverseForNonTCP(t *testing.T) {
 	t.Parallel()
 

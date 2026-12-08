@@ -240,17 +240,19 @@ FLAGS
   -r, --refresh DURATION       refresh interval in TUI (default: 1s)
   -t, --timeout DURATION       timeout for packet capture in CLI (0 = run until interrupted) (default: 10m0s)
       --interval DURATION      in CLI, print per-interval deltas every DURATION instead of one report at exit (0 = disabled) (default: 0s)
-      --max-entries UINT       override pkt_count, flow_app_proto and sock_info map max_entries (0 = compile-time default) (default: 0)
+      --max-entries UINT       override pkt_count, flow_app_proto, flow_rtt, flow_dns, nat_xlat and sock_info map max_entries (0 = compile-time default) (default: 0)
       --top UINT               show only the top N rows (0 = all) (default: 0)
       --no-arp                 disable ARP capture in TC/XDP modes (skips parse_arp dispatch)
   -a, --aggregate              if true, output aggregate totals instead of per-flow rows
-      --aggregate-by STRING    aggregate grouped by a key (implies --aggregate); one of: cgroup, comm, container, dir, dstip, dstnet, dstport, l7, netns, pair, pid, pod, proto, reason, srcip, srcnet, srcport
+      --aggregate-by STRING    aggregate grouped by a key (implies --aggregate); one of: cgroup, comm, container, dir, dnsrcode, dstip, dstnet, dstport, l7, netns, pair, pid, pod, proto, reason, srcip, srcnet, srcport, tcpflags
       --exit-over STRING       exit with status 2 if the aggregate bitrate exceeds this threshold, e.g. 100Mbps (implies --aggregate)
       --exit-over-pps STRING   exit with status 2 if the aggregate packet rate exceeds this threshold, e.g. 50k (implies --aggregate)
       --host STRING            only show flows whose source or destination is in these comma-separated IPs/CIDRs
       --port STRING            only show TCP/UDP flows whose source or destination port is in this comma-separated list
       --proto STRING           only show flows of these comma-separated protocols, e.g. tcp,udp,icmpv4
       --netns STRING           only count these comma-separated network namespaces: /run/netns names, inode numbers or /proc/PID/ns/net paths (--kprobes, --cgroup, --drops)
+      --nat                    annotate flows with their NAT translation (kprobe on nf_nat_manip_pkt; needs the nf_nat module)
+      --metrics STRING         serve Prometheus metrics at http://ADDR/metrics, e.g. :9090 (per-group series with --aggregate-by)
       --mark STRING            only count packets whose skb mark matches MARK[/MASK] (TC, --cgroup, --drops)
 ```
 
@@ -309,6 +311,15 @@ When the per-flow map is too small for the number of flows, its LRU eviction dis
 
 `--kprobes` switches to KProbe mode to track TCP and UDP traffic per process. Performance is lower compared to TC and XDP modes, but all per-process traffic is visible across all cgroups, containers, and Kubernetes pods. Additional details such as process command name, process ID, and control group are displayed.
 
+### Per-flow annotations
+
+Rows can carry more than byte and packet counts. Each annotation is omitted when absent.
+
+- **TCP flags** (`flags: SYN|ACK`, JSON `tcpFlags`): the union of the flags seen on the flow, in TC, XDP, cgroup and drops modes. A flow stuck at `SYN` never completed its handshake, and an `RST` was a reset. In `--drops`, `flags: SYN` with `reason: NO_SOCKET` is a connection attempt to a closed port. KProbes rows have none, because those hooks see socket calls, not segments. `--aggregate-by tcpflags` groups by them.
+- **TCP round-trip time** (`srtt: 1.2ms`, JSON `srttUs`): the connection's smoothed RTT as the kernel last estimated it (`tcp_sock.srtt_us`). It is a gauge, the latest value rather than an average over the run, and appears once the kernel has a first sample. KProbes reads it whenever the process sends or reads. cgroup mode reads it from the packet's socket in both directions. TC reads it on egress: an ingress packet has no socket yet at that hook, so the ingress row takes the value from its egress counterpart. XDP has no socket and no RTT. Only TCP that terminates on this host has a socket, so forwarded traffic has none.
+- **DNS** (`dns: NXDOMAIN, dnsErrors: 1/3, dnsLatency: 4ms`; JSON `dnsRcode`, `dnsResponses`, `dnsErrors`, `dnsLatencyUs`): for UDP flows to or from port 53, the number of responses, how many had a non-zero response code, the latest response code, and the mean time from query to response. Both rows of an exchange carry it. Latency needs both packets: XDP sees only ingress, so on a client it reports response codes without latency. KProbes reads only linear packet data, which usually holds a DNS message. DNS over TCP and DoH/DoT are not tracked. `--aggregate-by dnsrcode` groups by the latest response code.
+- **NAT** (`nat: 10.244.0.7:8080 -> 192.0.2.10:50000`, JSON `natSrcIp`/`natDstIp`/`natSrcPort`/`natDstPort`, with `--nat`): the flow's other side of a netfilter NAT. A pre-NAT row shows where it was translated to, and a post-NAT row shows where it came from. Typical cases are a Kubernetes or Docker service address and the pod behind it, or a masqueraded client and its public address. It works in every mode, through a kprobe on `nf_nat_manip_pkt`, so the `nf_nat` module must be loaded. If it is not, pktstat-bpf warns and runs without NAT. TCP and UDP only. IPVS (kube-proxy's `ipvs` mode) is a different code path and is not covered.
+
 `--cgroup <path>` measures ingress and egress traffic for the specified control group. Process command name and process ID are displayed when available.
 
 In KProbes and cgroup modes each row also records the network namespace it belongs to, shown as `netns:` (a `/run/netns` name, `init` for PID 1's namespace, else the inode) whenever it is not pktstat-bpf's own. This matters for containers: traffic between the host and a container, or between two containers, passes through two network stacks on the same machine, so KProbes counts it twice — once as sent in one namespace and once as received in the other. Those rows now differ by `netns`, and `--netns` or `--aggregate-by netns` separates them. In cgroup mode the namespace comes from socket creation, like the process ID, so sockets created before pktstat-bpf started, and server-side sockets from `accept()`, have none.
@@ -362,6 +373,8 @@ Because no per-flow rows are materialised, a `--aggregate` total reports no `flo
 | `srcip`, `dstip`, `pair` | source address, destination address, or the `src -> dst` pair |
 | `srcnet`, `dstnet` | enclosing `/24` (IPv4) or `/64` (IPv6), which helps spot a DoS source spread over one network |
 | `srcport`, `dstport` | port with protocol, e.g. `443/TCP`; only TCP and UDP rows have one |
+| `tcpflags` | union of TCP flags seen, e.g. `SYN` for handshakes that never completed |
+| `dnsrcode` | latest DNS response code (`NOERROR`, `NXDOMAIN`, …) of port-53 flows |
 
 For example:
 
@@ -426,3 +439,19 @@ pktstat-bpf --kprobes --timeout 5s --aggregate-by comm --exit-over 50Mbps
 
 > [!NOTE]
 > Which capture mode you pick changes what the total *means*. `--cgroup` counts `skb->len`, closest to real bandwidth. `--kprobes` counts payload bytes handed down from userspace at hooks like `tcp_sendmsg`, which is not the same as wire bytes. For bandwidth threshold checks against a cgroup, prefer `--cgroup`. See [Byte and packet accounting](#byte-and-packet-accounting).
+
+### Prometheus metrics
+
+`--metrics ADDR` serves the counters at `http://ADDR/metrics` in the Prometheus text format, in every capture mode and alongside the CLI or TUI. The listener is bound at startup, so a busy port fails before anything is attached. For a long-running exporter, disable the timeout:
+
+```shell
+pktstat-bpf --kprobes --timeout 0 --metrics :9090 --aggregate-by comm > /dev/null
+```
+
+| Metric | Type | Source |
+|--------|------|--------|
+| `pktstat_bytes_total`, `pktstat_packets_total` | counter | `total_count`: exact, immune to flow-table eviction |
+| `pktstat_group_bytes_total{KEY="…"}`, `pktstat_group_packets_total{KEY="…"}` | counter | per `--aggregate-by KEY` group |
+| `pktstat_group_flows{KEY="…"}` | gauge | flows in the group |
+
+The label name is the `--aggregate-by` key itself (`comm`, `cgroup`, `dstnet`, …). Per-group series exist only with `--aggregate-by`, because per-flow labels would create one series per 5-tuple. The `--host`/`--port`/`--proto` filters apply. Group counters are summed over the LRU flow table, so an evicted flow lowers its group's counter, which Prometheus reads as a counter reset; raise `--max-entries` if pktstat-bpf warns about unattributed bytes.

@@ -20,7 +20,7 @@
 // the fields it did fill — a drop is never skipped for being unparseable.
 // IPv6 extension headers are not walked: such drops show the extension
 // header as the protocol.
-static __attribute__((noinline)) void drop_parse(struct sk_buff *skb,
+static __attribute__((noinline)) __u8 drop_parse(struct sk_buff *skb,
                                                  statkey *key) {
   unsigned char *head = (unsigned char *)BPF_CORE_READ(skb, head);
   __u16 nh = BPF_CORE_READ(skb, network_header);
@@ -30,7 +30,7 @@ static __attribute__((noinline)) void drop_parse(struct sk_buff *skb,
   __u8 ip_proto;
 
   if (nh == (__u16)~0U) {
-    return; // dropped before the network header was set
+    return 0; // dropped before the network header was set
   }
 
   switch (proto) {
@@ -38,19 +38,19 @@ static __attribute__((noinline)) void drop_parse(struct sk_buff *skb,
     struct iphdr ih;
     if ((__u32)nh + sizeof(ih) > tail ||
         bpf_probe_read_kernel(&ih, sizeof(ih), head + nh) != 0) {
-      return;
+      return 0;
     }
     // ihl from the raw first byte: no bitfield access on a stack copy.
     __u8 ihl = *(__u8 *)&ih & 0x0f;
     if (ihl < 5) {
-      return;
+      return 0;
     }
     MAP_V4_IN_V6(key->srcip, ih.saddr);
     MAP_V4_IN_V6(key->dstip, ih.daddr);
     ip_proto = ih.protocol;
     key->proto = ip_proto;
     if (bpf_ntohs(ih.frag_off) & IP4_FRAG_OFFSET_MASK) {
-      return; // non-first fragment: no L4 header
+      return 0; // non-first fragment: no L4 header
     }
     l4 = (__u32)nh + (__u32)ihl * 4;
     break;
@@ -59,7 +59,7 @@ static __attribute__((noinline)) void drop_parse(struct sk_buff *skb,
     struct ipv6hdr ih;
     if ((__u32)nh + sizeof(ih) > tail ||
         bpf_probe_read_kernel(&ih, sizeof(ih), head + nh) != 0) {
-      return;
+      return 0;
     }
     key->srcip = ih.saddr;
     key->dstip = ih.daddr;
@@ -70,18 +70,25 @@ static __attribute__((noinline)) void drop_parse(struct sk_buff *skb,
   }
   case ETH_P_ARP:
     key->proto = PROTO_ARP_FAKE;
-    return;
+    return 0;
   default:
-    return;
+    return 0;
   }
 
   __u8 b[4];
   if (l4 + sizeof(b) > tail || bpf_probe_read_kernel(b, sizeof(b), head + l4)) {
-    return;
+    return 0;
   }
+
+  __u8 flags = 0;
 
   switch (ip_proto) {
   case IPPROTO_TCP:
+    // Flags byte at offset 13; a short read just leaves them unknown.
+    if (l4 + 14 <= tail) {
+      bpf_probe_read_kernel(&flags, 1, head + l4 + 13);
+    }
+    // fallthrough
   case IPPROTO_UDP:
     key->src_port = ((__u16)b[0] << 8) | b[1];
     key->dst_port = ((__u16)b[2] << 8) | b[3];
@@ -92,6 +99,8 @@ static __attribute__((noinline)) void drop_parse(struct sk_buff *skb,
     key->dst_port = b[1]; // code
     break;
   }
+
+  return flags;
 }
 
 // Counts every dropped packet per flow and drop reason. kfree_skb (unlike
@@ -121,11 +130,11 @@ int kfree_skb(struct trace_event_raw_kfree_skb *ctx) {
   statkey key;
   __builtin_memset(&key, 0, sizeof(key));
 
-  drop_parse(skb, &key);
+  __u8 tcp_flags = drop_parse(skb, &key);
   key.pid = (pid_t)reason; // see statkey: pid carries the reason here
   key.netns = skb_netns(skb);
 
-  update_val(&key, BPF_CORE_READ(skb, len));
+  update_val_flags(&key, BPF_CORE_READ(skb, len), tcp_flags);
 
   return 0;
 }

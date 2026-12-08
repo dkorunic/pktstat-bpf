@@ -76,6 +76,8 @@ func run() int {
 
 	warnOnMultipleCaptureModes()
 
+	metricsLn := listenMetrics()
+
 	// Set below from whichever mode-specific BPF object is loaded.
 	var (
 		pktCount   *ebpf.Map
@@ -87,10 +89,7 @@ func run() int {
 	case *useDrops:
 		dropSpec := loadAndPatchSpec("drop", loadDrop, 0)
 
-		// Declared by the shared header but never written by this program.
-		if m, ok := dropSpec.Maps["flow_app_proto"]; ok && m != nil {
-			m.MaxEntries = 1
-		}
+		shrinkUnusedMaps(dropSpec, "flow_app_proto", "flow_rtt", "flow_dns", "dns_pending")
 
 		var objsDrop dropObjects
 		if err := dropSpec.LoadAndAssign(&objsDrop, nil); err != nil {
@@ -124,6 +123,8 @@ func run() int {
 		pktCount = objsCgroupSkb.PktCount
 		l7Map = objsCgroupSkb.FlowAppProto
 		totalCount = objsCgroupSkb.TotalCount
+		flowRTTMap = objsCgroupSkb.FlowRtt
+		flowDNSMap = objsCgroupSkb.FlowDns
 
 		cgroupSpec := loadAndPatchSpec("cgroup", loadCgroup, cgroupFsMagic)
 
@@ -165,6 +166,8 @@ func run() int {
 		pktCount = objsKprobe.PktCount
 		l7Map = objsKprobe.FlowAppProto
 		totalCount = objsKprobe.TotalCount
+		flowRTTMap = objsKprobe.FlowRtt
+		flowDNSMap = objsKprobe.FlowDns
 
 		cgroupSpec := loadAndPatchSpec("cgroup", loadCgroup, cgroupFsMagic)
 
@@ -175,27 +178,9 @@ func run() int {
 
 		defer func() { _ = objsCgroup.Close() }()
 
-		hooks := []kprobeHook{
-			{kprobe: "tcp_sendmsg", prog: objsKprobe.TcpSendmsg},
-			{kprobe: "tcp_sendmsg", prog: objsKprobe.TcpSendmsgRet, ret: true},
-			{kprobe: "tcp_cleanup_rbuf", prog: objsKprobe.TcpCleanupRbuf},
-			{kprobe: "tcp_retransmit_skb", prog: objsKprobe.TcpRetransmitSkb},
-			{kprobe: "ip_send_skb", prog: objsKprobe.IpSendSkb},
-			{kprobe: "ip6_send_skb", prog: objsKprobe.Ip6SendSkb},
-			{kprobe: "skb_consume_udp", prog: objsKprobe.SkbConsumeUdp},
-			{kprobe: "icmp_rcv", prog: objsKprobe.IcmpRcv},
-			{kprobe: "icmpv6_rcv", prog: objsKprobe.Icmpv6Rcv},
-			{kprobe: "ip_local_out", prog: objsKprobe.IpLocalOut},
-			{kprobe: "ip6_local_out", prog: objsKprobe.Ip6LocalOut},
-			{kprobe: "ip_output", prog: objsKprobe.IpOutput},
-			{kprobe: "ip6_output", prog: objsKprobe.Ip6Output},
-			{kprobe: "ip_rcv", prog: objsKprobe.IpRcv},
-			{kprobe: "ipv6_rcv", prog: objsKprobe.Ipv6Rcv},
-		}
-
 		cGroupCacheInit()
 
-		links = startKProbes(hooks, links)
+		links = startKProbes(kprobeHooks(&objsKprobe), links)
 		links = startCGroupTrace(objsCgroup, links)
 
 		rd, err := cGroupWatcher(objsCgroup)
@@ -210,6 +195,7 @@ func run() int {
 		ifaces := lookupIfaces(*ifname)
 
 		xdpSpec := loadAndPatchSpec("XDP", loadXdp, 0)
+		shrinkUnusedMaps(xdpSpec, "flow_rtt") // no socket under XDP
 
 		var objsXDP xdpObjects
 		if err := xdpSpec.LoadAndAssign(&objsXDP, nil); err != nil {
@@ -221,6 +207,7 @@ func run() int {
 		pktCount = objsXDP.PktCount
 		l7Map = objsXDP.FlowAppProto
 		totalCount = objsXDP.TotalCount
+		flowDNSMap = objsXDP.FlowDns
 
 		links = startXDP(objsXDP, ifaces, links)
 
@@ -240,14 +227,24 @@ func run() int {
 		pktCount = objsTC.PktCount
 		l7Map = objsTC.FlowAppProto
 		totalCount = objsTC.TotalCount
+		flowRTTMap = objsTC.FlowRtt
+		flowDNSMap = objsTC.FlowDns
 
 		links = startTC(objsTC, ifaces, links)
 	}
+
+	natLinks, closeNAT := startNAT()
+	links = append(links, natLinks...)
+
+	defer closeNAT()
 
 	c1, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	startTime := time.Now()
+
+	// Deferred after the objects' Close: runs first, draining scrapes.
+	defer serveMetrics(metricsLn, pktCount, l7Map, totalCount, startTime)()
 
 	if *enableTUI {
 		drawTUI(pktCount, l7Map, totalCount, startTime)
@@ -267,6 +264,28 @@ func run() int {
 	}
 
 	return 0
+}
+
+// kprobeHooks lists the KProbes-mode programs and the kernel functions they
+// attach to.
+func kprobeHooks(objs *kprobeObjects) []kprobeHook {
+	return []kprobeHook{
+		{kprobe: "tcp_sendmsg", prog: objs.TcpSendmsg},
+		{kprobe: "tcp_sendmsg", prog: objs.TcpSendmsgRet, ret: true},
+		{kprobe: "tcp_cleanup_rbuf", prog: objs.TcpCleanupRbuf},
+		{kprobe: "tcp_retransmit_skb", prog: objs.TcpRetransmitSkb},
+		{kprobe: "ip_send_skb", prog: objs.IpSendSkb},
+		{kprobe: "ip6_send_skb", prog: objs.Ip6SendSkb},
+		{kprobe: "skb_consume_udp", prog: objs.SkbConsumeUdp},
+		{kprobe: "icmp_rcv", prog: objs.IcmpRcv},
+		{kprobe: "icmpv6_rcv", prog: objs.Icmpv6Rcv},
+		{kprobe: "ip_local_out", prog: objs.IpLocalOut},
+		{kprobe: "ip6_local_out", prog: objs.Ip6LocalOut},
+		{kprobe: "ip_output", prog: objs.IpOutput},
+		{kprobe: "ip6_output", prog: objs.Ip6Output},
+		{kprobe: "ip_rcv", prog: objs.IpRcv},
+		{kprobe: "ipv6_rcv", prog: objs.Ipv6Rcv},
+	}
 }
 
 // warnOnMultipleCaptureModes logs when more than one capture-mode flag was
@@ -610,6 +629,17 @@ func loadAndPatchSpec(name string, loader func() (*ebpf.CollectionSpec, error),
 	return spec
 }
 
+// shrinkUnusedMaps cuts maps a program declares (via the shared header) but
+// never writes to one entry: LRU hashes preallocate, so each would otherwise
+// cost its full MAX_ENTRIES of kernel memory for nothing.
+func shrinkUnusedMaps(spec *ebpf.CollectionSpec, names ...string) {
+	for _, name := range names {
+		if m, ok := spec.Maps[name]; ok && m != nil {
+			m.MaxEntries = 1
+		}
+	}
+}
+
 // applyCgrpfsMagic rewrites the BPF-side `cgrpfs_magic` global constant on a
 // CollectionSpec before it is loaded into the kernel. The BPF programs use
 // this value at runtime to pick between cgroup v1 and v2 code paths; because
@@ -636,12 +666,15 @@ func applyCgrpfsMagic(spec *ebpf.CollectionSpec, magic uint64) error {
 //   - pkt_count: shared per-CPU LRU hash holding per-flow counters.
 //   - sock_info: cookie→PID/comm map in cgroup_skb mode; must scale with
 //     pkt_count or large --max-entries silently degrades to 131072 sockets.
+//   - flow_app_proto, flow_rtt, flow_dns, nat_xlat: per-5-tuple annotations
+//     of pkt_count rows. dns_pending holds only in-flight queries and keeps
+//     its fixed size.
 func applyMaxEntries(spec *ebpf.CollectionSpec) {
 	if *maxEntries == 0 {
 		return
 	}
 
-	for _, name := range [...]string{"pkt_count", "sock_info", "flow_app_proto"} {
+	for _, name := range [...]string{"pkt_count", "sock_info", "flow_app_proto", "flow_rtt", "flow_dns", "nat_xlat"} {
 		if m, ok := spec.Maps[name]; ok && m != nil {
 			m.MaxEntries = uint32(*maxEntries) //nolint:gosec // bounded to MaxUint32 in parseFlags
 		}

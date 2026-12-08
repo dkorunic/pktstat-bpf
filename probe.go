@@ -343,3 +343,35 @@ func startDrops(objs dropObjects, links []link.Link) []link.Link {
 
 	return append(links, l)
 }
+
+// startNAT loads and attaches the --nat tracker, returning its link and a
+// close function for its objects. A failure — most often the nf_nat module
+// not being loaded — only loses the NAT annotation, so it is a warning and
+// the capture runs on without it.
+func startNAT() ([]link.Link, func()) {
+	if !*trackNAT {
+		return nil, func() {}
+	}
+
+	spec := loadAndPatchSpec("NAT", loadNat, 0)
+
+	var objs natObjects
+	if err := spec.LoadAndAssign(&objs, nil); err != nil {
+		log.Printf("Warning: --nat disabled, loading the NAT tracker failed: %v", err)
+
+		return nil, func() {}
+	}
+
+	l, err := link.Kprobe("nf_nat_manip_pkt", objs.NfNatManipPkt, nil)
+	if err != nil {
+		_ = objs.Close()
+
+		log.Printf("Warning: --nat disabled, attaching to nf_nat_manip_pkt failed (is the nf_nat module loaded?): %v", err)
+
+		return nil, func() {}
+	}
+
+	natMap = objs.NatXlat
+
+	return []link.Link{l}, func() { _ = objs.Close() }
+}

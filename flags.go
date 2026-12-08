@@ -28,9 +28,9 @@ const (
 
 var (
 	ifname, xdpMode, useCGroup, aggregateBy, exitOver, exitOverPPS             *string
-	filterHost, filterPort, filterProto, filterNetns, filterMark               *string
+	filterHost, filterPort, filterProto, filterNetns, filterMark, metricsAddr  *string
 	jsonOutput, version, help, useXDP, useKProbes, enableTUI, noARP, aggregate *bool
-	useDrops                                                                   *bool
+	useDrops, trackNAT                                                         *bool
 	timeout, refresh, interval                                                 *time.Duration
 	maxEntries, topN                                                           *uint
 	xdpAttachFlags                                                             link.XDPAttachFlags
@@ -79,7 +79,7 @@ func parseFlags() {
 		"in CLI, print per-interval deltas every DURATION instead of one report at exit (0 = disabled)")
 
 	maxEntries = fs.UintLong("max-entries", 0,
-		"override pkt_count, flow_app_proto and sock_info map max_entries (0 = compile-time default)")
+		"override pkt_count, flow_app_proto, flow_rtt, flow_dns, nat_xlat and sock_info map max_entries (0 = compile-time default)")
 	topN = fs.UintLong("top", 0, "show only the top N rows (0 = all)")
 	noARP = fs.BoolLong("no-arp", "disable ARP capture in TC/XDP modes (skips parse_arp dispatch)")
 
@@ -97,6 +97,9 @@ func parseFlags() {
 	filterNetns = fs.StringLong("netns", "",
 		"only count these comma-separated network namespaces: /run/netns names, inode numbers or "+
 			"/proc/PID/ns/net paths (--kprobes, --cgroup, --drops)")
+	trackNAT = fs.BoolLong("nat", "annotate flows with their NAT translation (kprobe on nf_nat_manip_pkt; needs the nf_nat module)")
+	metricsAddr = fs.StringLong("metrics", "",
+		"serve Prometheus metrics at http://ADDR/metrics, e.g. :9090 (per-group series with --aggregate-by)")
 	filterMark = fs.StringLong("mark", "", "only count packets whose skb mark matches MARK[/MASK] (TC, --cgroup, --drops)")
 
 	var err error
