@@ -147,6 +147,15 @@ func cGroupToPath(id uint64) string {
 		return p
 	}
 
+	// A walk just ran (for another id, a refresh or startup) and did not
+	// find this one either. Answer with the placeholder without walking
+	// again or marking the id unknown: a burst of unresolvable ids — dead
+	// pods on a churning node — then costs one walk per debounce interval
+	// instead of one per id, and the id is retried after the interval.
+	if time.Now().UnixNano()-lastCgroupRefreshNano.Load() < int64(cgroupRefreshMinInterval) {
+		return unknownCgroupPath(id)
+	}
+
 	cgroupWalkBegin()
 
 	// Walk outside the cache lock so readers aren't blocked.

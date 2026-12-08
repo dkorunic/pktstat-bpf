@@ -458,16 +458,15 @@ detect_and_cache_l7_skb(struct sk_buff *skb, __u32 payload_off,
 // so the bytes at th_off are payload. Inert on the outbound side, which is
 // pre-fragmentation.
 static __attribute__((noinline)) __u32
-extract_tcp_flowkey_skb(struct sk_buff *skb, statkey *key) {
+extract_tcp_flowkey_skb(struct sk_buff *skb, statkey *key, __u16 eth_proto) {
   unsigned char *head = (unsigned char *)BPF_CORE_READ(skb, head);
   __u16 nh_off = BPF_CORE_READ(skb, network_header);
   // transport_header valid here: IP stack sets it before ip_local_out / ip_rcv.
   __u16 th_off = BPF_CORE_READ(skb, transport_header);
-  __u16 proto_be = BPF_CORE_READ(skb, protocol);
 
   __u8 ip_proto;
 
-  switch (bpf_ntohs(proto_be)) {
+  switch (eth_proto) {
   case ETH_P_IP: {
     struct iphdr *iphdr = (struct iphdr *)(head + nh_off);
     ip_proto = BPF_CORE_READ(iphdr, protocol);
@@ -545,7 +544,7 @@ extract_tcp_flowkey_skb(struct sk_buff *skb, statkey *key) {
 // consistent with pkt_count. Safe to call unconditionally; returns
 // immediately for non-TCP or non-IP skbs.
 static inline __attribute__((always_inline)) void
-sniff_tcp_skb(struct sk_buff *skb) {
+sniff_tcp_skb(struct sk_buff *skb, __u16 eth_proto) {
   // Gated here rather than only in detect_and_cache_l7_skb so that
   // extract_tcp_flowkey_skb — a noinline sub-program doing a dozen
   // BPF_CORE_READs — is skipped as well under --aggregate.
@@ -556,7 +555,7 @@ sniff_tcp_skb(struct sk_buff *skb) {
   statkey key;
   __builtin_memset(&key, 0, sizeof(key));
 
-  __u32 payload_off = extract_tcp_flowkey_skb(skb, &key);
+  __u32 payload_off = extract_tcp_flowkey_skb(skb, &key, eth_proto);
   if (payload_off == 0) {
     return;
   }
@@ -939,9 +938,14 @@ process_tcp(bool receive, struct sock *sk, statkey *key, pid_t pid) {
 }
 
 // On success, publishes the parsed udphdr via udphdr_out (NULL to skip).
+//
+// eth_proto is the address family (ETH_P_IP / ETH_P_IPV6). Send hooks pass
+// their own: at ip_send_skb entry skb->protocol is still 0 (ip_output sets it
+// later), which used to drop every IPv4 UDP send. Receive passes
+// skb->protocol, which eth_type_trans has set by then.
 static inline __attribute__((always_inline)) bool
 process_udp_recv(bool receive, struct sk_buff *skb, statkey *key, pid_t pid,
-                 struct udphdr **udphdr_out) {
+                 __u16 eth_proto, struct udphdr **udphdr_out) {
   // Cache the CO-RE chain; compiler can't CSE across relocations.
   unsigned char *head = (unsigned char *)BPF_CORE_READ(skb, head);
   __u16 nh_off = BPF_CORE_READ(skb, network_header);
@@ -949,13 +953,11 @@ process_udp_recv(bool receive, struct sk_buff *skb, statkey *key, pid_t pid,
 
   struct udphdr *udphdr = (struct udphdr *)(head + th_off);
 
-  __u16 proto = BPF_CORE_READ(skb, protocol);
-
   // Header has src=peer/dst=us; flip when sending.
   struct in6_addr *ip_src = receive ? &key->srcip : &key->dstip;
   struct in6_addr *ip_dst = receive ? &key->dstip : &key->srcip;
 
-  switch (bpf_ntohs(proto)) {
+  switch (eth_proto) {
   case ETH_P_IP: {
     struct iphdr *iphdr = (struct iphdr *)(head + nh_off);
     __be32 ip4_pkt_src = BPF_CORE_READ(iphdr, saddr);
@@ -1047,21 +1049,64 @@ process_icmp6(struct sk_buff *skb, statkey *key, pid_t pid) {
   return bpf_ntohs(BPF_CORE_READ(iphdr, payload_len));
 }
 
+// decode_l4_meta fills the port slots from the first bytes of an ESP/AH/GRE/
+// OSPF header, read from kernel memory into `b`. Same encoding as parse_esp /
+// parse_ah / parse_gre / parse_ospf use on the direct-packet-access path, so
+// both paths produce identical keys — keep them in step.
+static inline __attribute__((always_inline)) void
+decode_l4_meta(const __u8 *b, __u8 ip_proto, statkey *key) {
+  switch (ip_proto) {
+  case IPPROTO_ESP: // SPI at 0, split high/low 16 bits
+    key->src_port = ((__u16)b[0] << 8) | b[1];
+    key->dst_port = ((__u16)b[2] << 8) | b[3];
+    break;
+  case IPPROTO_AH: // SPI at 4
+    key->src_port = ((__u16)b[4] << 8) | b[5];
+    key->dst_port = ((__u16)b[6] << 8) | b[7];
+    break;
+  case IPPROTO_GRE: // src_port=inner proto, dst_port=flags
+    key->src_port = ((__u16)b[2] << 8) | b[3];
+    key->dst_port = ((__u16)b[0] << 8) | b[1];
+    break;
+  case IPPROTO_OSPF: // src_port=type, dst_port=version
+    key->src_port = b[1];
+    key->dst_port = b[0];
+    break;
+  }
+}
+
 // Fill `key` from an skb for ESP/AH/GRE/OSPF; returns 0 to skip everything else
 // (TCP/UDP/ICMP have their own kprobes — counting here would double-count).
 //
+// Non-first fragments count under zeroed port slots, as in process_ip4 /
+// process_ip6: their bytes at the L4 offset are payload, not a header.
+//
+// eth_proto (ETH_P_IP / ETH_P_IPV6) comes from the hook, not skb->protocol:
+// at ip{,6}_local_out entry that field is not set yet either — it is 0 for a
+// fresh socket skb, and a tunnel's *inner* protocol for an encapsulated one,
+// which would parse an ip6gre outer header as IPv4. The hook's family is
+// always right.
+//
+// Length: on the send side (ip{,6}_local_out entry) the IP length field is
+// still 0 — __ip_local_out / __ip6_local_out fill it in after our probe — so
+// fall back to skb->len, which there spans exactly the IP packet (data sits
+// at the network header). On receive the header field is authoritative:
+// skb->len may still include link-layer padding that ip_rcv trims later.
+//
 // __noinline: inlining tripped "R3 !read_ok" in the verifier on kernel 6.12.
 static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
-                                                       statkey *key,
-                                                       pid_t pid) {
+                                                       statkey *key, pid_t pid,
+                                                       __u16 eth_proto) {
   unsigned char *head = (unsigned char *)BPF_CORE_READ(skb, head);
   __u16 nh_off = BPF_CORE_READ(skb, network_header);
-  __u16 proto_be = BPF_CORE_READ(skb, protocol);
+  __u32 skb_len = BPF_CORE_READ(skb, len);
 
   __u8 ip_proto;
   size_t ip_payload_len;
+  __u32 l4_off;
+  bool non_first_frag = false;
 
-  switch (bpf_ntohs(proto_be)) {
+  switch (eth_proto) {
   case ETH_P_IP: {
     struct iphdr *iphdr = (struct iphdr *)(head + nh_off);
     ip_proto = BPF_CORE_READ(iphdr, protocol);
@@ -1071,19 +1116,26 @@ static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
       return 0;
     }
 
+    non_first_frag = (bpf_ntohs(BPF_CORE_READ(iphdr, frag_off)) &
+                      IP4_FRAG_OFFSET_MASK) != 0;
+
     __be32 ip4_src = BPF_CORE_READ(iphdr, saddr);
     __be32 ip4_dst = BPF_CORE_READ(iphdr, daddr);
     MAP_V4_IN_V6(key->srcip, ip4_src);
     MAP_V4_IN_V6(key->dstip, ip4_dst);
 
-    __u16 tot_len = bpf_ntohs(BPF_CORE_READ(iphdr, tot_len));
+    __u32 tot_len = bpf_ntohs(BPF_CORE_READ(iphdr, tot_len));
+    if (tot_len == 0) {
+      tot_len = skb_len; // send side: not filled in yet (see above)
+    }
     __u8 ihl_raw = (__u8)BPF_CORE_READ_BITFIELD_PROBED(iphdr, ihl);
     // ihl < 5 is malformed; match process_ip4 / __icmp_send.
     if (unlikely(ihl_raw < 5)) {
       return 0;
     }
-    __u16 ihl_bytes = (__u16)ihl_raw * 4;
+    __u32 ihl_bytes = (__u32)ihl_raw * 4;
     ip_payload_len = (ihl_bytes <= tot_len) ? (size_t)(tot_len - ihl_bytes) : 0;
+    l4_off = (__u32)nh_off + ihl_bytes;
     break;
   }
   case ETH_P_IPV6: {
@@ -1098,17 +1150,23 @@ static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
                  ip_proto != IPPROTO_FRAGMENT && ip_proto != IPPROTO_DSTOPTS)) {
         break;
       }
-      __u8 pair[2];
+      // 4 bytes: a fragment header's offset lives in bytes 2-3. Safe —
+      // every header walked here is >= 8 bytes.
+      __u8 ext[4];
       if (bpf_probe_read_kernel(
-              pair, 2, head + nh_off + sizeof(*iphdr) + ext_skip) != 0) {
+              ext, sizeof(ext), head + nh_off + sizeof(*iphdr) + ext_skip) !=
+          0) {
         return 0;
       }
       if (ip_proto == IPPROTO_FRAGMENT) {
-        ip_proto = pair[0];
+        if ((((__u16)ext[2] << 8) | (__u16)ext[3]) & IP6_FRAG_OFFSET_MASK) {
+          non_first_frag = true;
+        }
+        ip_proto = ext[0];
         ext_skip += 8;
       } else {
-        ip_proto = pair[0];
-        ext_skip += ((__u32)(pair[1] + 1) * 8);
+        ip_proto = ext[0];
+        ext_skip += ((__u32)(ext[1] + 1) * 8);
       }
     }
 
@@ -1120,9 +1178,13 @@ static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
     BPF_CORE_READ_INTO(&key->srcip, iphdr, saddr);
     BPF_CORE_READ_INTO(&key->dstip, iphdr, daddr);
 
-    __u16 payload_len = bpf_ntohs(BPF_CORE_READ(iphdr, payload_len));
+    __u32 payload_len = bpf_ntohs(BPF_CORE_READ(iphdr, payload_len));
+    if (payload_len == 0 && skb_len > sizeof(*iphdr)) {
+      payload_len = skb_len - (__u32)sizeof(*iphdr); // send side, see above
+    }
     ip_payload_len =
         (ext_skip <= payload_len) ? (size_t)(payload_len - ext_skip) : 0;
+    l4_off = (__u32)nh_off + (__u32)sizeof(*iphdr) + ext_skip;
     break;
   }
   default:
@@ -1131,16 +1193,25 @@ static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
 
   key->proto = ip_proto;
   key->pid = pid;
-  // Port slots left zero; SPI/type/flags decoded later via probe_read.
+
+  // 8 bytes cover every field decode_l4_meta reads (AH SPI ends at byte 8).
+  // On a failed read the helper zeroes the buffer, leaving the slots zero.
+  if (!non_first_frag) {
+    __u8 l4[8];
+    if (bpf_probe_read_kernel(l4, sizeof(l4), head + l4_off) == 0) {
+      decode_l4_meta(l4, ip_proto, key);
+    }
+  }
 
   return ip_payload_len;
 }
 
 static inline __attribute__((always_inline)) size_t
-process_udp_send(struct sk_buff *skb, statkey *key, pid_t pid) {
+process_udp_send(struct sk_buff *skb, statkey *key, pid_t pid,
+                 __u16 eth_proto) {
   // Reuse the udphdr that process_udp_recv resolved.
   struct udphdr *udphdr = NULL;
-  if (!process_udp_recv(false, skb, key, pid, &udphdr))
+  if (!process_udp_recv(false, skb, key, pid, eth_proto, &udphdr))
     return 0;
 
   return bpf_ntohs(BPF_CORE_READ(udphdr, len));

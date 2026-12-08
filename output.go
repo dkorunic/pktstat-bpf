@@ -876,7 +876,7 @@ func (f *flowFilterSpec) bpfNets() [filterMaxNets]bpfFilterNet {
 	for i, p := range f.prefixes {
 		bits := p.Bits()
 		if p.Addr().Is4() {
-			bits += 96 // ::ffff:0:0/96 prefix of the IPv4-mapped form
+			bits += ipv4MappedBits
 		}
 
 		out[i].Addr = p.Masked().Addr().As16()
@@ -910,14 +910,32 @@ func (f *flowFilterSpec) bpfProtos() [filterProtoWords]uint64 {
 	return out
 }
 
+// ipv4MappedBits is the length of the ::ffff:0:0/96 IPv4-mapped prefix.
+const ipv4MappedBits = 96
+
+var errShortMappedPrefix = errors.New("IPv4-mapped prefix shorter than /96 mixes IPv4 and IPv6 space")
+
 // parseHostOrPrefix accepts a bare address as a single-host prefix, so
 // --host 10.0.0.1 and --host 10.0.0.0/8 both work. Prefixes are masked, so a
 // sloppy 10.1.2.3/8 still means 10.0.0.0/8.
+//
+// IPv4-mapped input (::ffff:10.0.0.0/104) is converted to plain IPv4
+// (10.0.0.0/8). Rows carry unmapped IPv4 addresses, and netip never matches
+// those against an IPv6 prefix, while the BPF filter (which compares the
+// mapped bytes) would — the two filters would disagree.
 func parseHostOrPrefix(s string) (netip.Prefix, error) {
 	if strings.Contains(s, "/") {
 		p, err := netip.ParsePrefix(s)
 		if err != nil {
 			return netip.Prefix{}, fmt.Errorf("host %q: %w", s, err)
+		}
+
+		if p.Addr().Is4In6() {
+			if p.Bits() < ipv4MappedBits {
+				return netip.Prefix{}, fmt.Errorf("host %q: %w", s, errShortMappedPrefix)
+			}
+
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-ipv4MappedBits)
 		}
 
 		return p.Masked(), nil
@@ -937,15 +955,15 @@ func parseHostOrPrefix(s string) (netip.Prefix, error) {
 // AppProto is deliberately absent: it can appear mid-flow once the L7 sniffer
 // sees a payload, and that must not look like a brand-new flow.
 type flowID struct {
-	SrcIP   netip.Addr
-	DstIP   netip.Addr
-	Proto   string
-	Dir     string
-	Comm    string
-	CGroup  string
-	Pid     int32
-	SrcPort uint16
-	DstPort uint16
+	SrcIP    netip.Addr
+	DstIP    netip.Addr
+	Proto    string
+	Dir      string
+	Comm     string
+	CGroupID uint64
+	Pid      int32
+	SrcPort  uint16
+	DstPort  uint16
 }
 
 // flowCounters is the cumulative state remembered per flow between intervals.
@@ -973,7 +991,7 @@ func flowDeltas(rows []statEntry, prev *map[flowID]flowCounters, dur float64, pa
 		e := &rows[i]
 		id := flowID{
 			SrcIP: e.SrcIP, DstIP: e.DstIP, Proto: e.Proto, Dir: e.Dir, Comm: e.Comm,
-			CGroup: e.CGroup, Pid: e.Pid, SrcPort: e.SrcPort, DstPort: e.DstPort,
+			CGroupID: e.cgroupID, Pid: e.Pid, SrcPort: e.SrcPort, DstPort: e.DstPort,
 		}
 		cur := flowCounters{bytes: e.Bytes, packets: e.Packets}
 		next[id] = cur

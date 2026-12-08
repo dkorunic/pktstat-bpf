@@ -7,6 +7,7 @@ package main
 
 import (
 	"encoding/binary"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -556,5 +557,38 @@ func TestStatkeyDirKeepsKeySize(t *testing.T) {
 		if _, ok := spec.Programs[prog]; !ok {
 			t.Errorf("TC spec lacks program %q", prog)
 		}
+	}
+}
+
+func TestSkipFinalInterval(t *testing.T) {
+	t.Parallel()
+
+	const iv = 10 * time.Second
+
+	for _, tt := range []struct {
+		name           string
+		elapsed        time.Duration
+		done, reported bool
+		want           bool
+	}{
+		{name: "regular tick", elapsed: iv, done: false, reported: true, want: false},
+		{name: "sliver after earlier reports", elapsed: time.Millisecond, done: true, reported: true, want: true},
+		{name: "long partial window", elapsed: 6 * time.Second, done: true, reported: true, want: false},
+		// --timeout shorter than half the interval: the only window must be
+		// reported, or the run prints nothing and never checks thresholds.
+		{name: "only window", elapsed: 3 * time.Second, done: true, reported: false, want: false},
+	} {
+		if got := skipFinalInterval(tt.done, tt.reported, tt.elapsed, iv); got != tt.want {
+			t.Errorf("%s: skipFinalInterval = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestSplitIfaceNames(t *testing.T) {
+	t.Parallel()
+
+	got := splitIfaceNames(" eth0,eth1,,eth0 , eth1")
+	if want := []string{"eth0", "eth1"}; !slices.Equal(got, want) {
+		t.Errorf("splitIfaceNames = %q, want %q", got, want)
 	}
 }

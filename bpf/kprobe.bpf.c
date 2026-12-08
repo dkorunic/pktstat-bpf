@@ -76,7 +76,7 @@ int BPF_KPROBE(ip_send_skb, struct net *net, struct sk_buff *skb) {
 
   pid_t pid = bpf_get_current_pid_tgid() >> 32;
 
-  size_t msglen = process_udp_send(skb, &key, pid);
+  size_t msglen = process_udp_send(skb, &key, pid, ETH_P_IP);
   if (unlikely(msglen == 0))
     return 0;
 
@@ -108,7 +108,7 @@ int BPF_KPROBE(ip6_send_skb, struct sk_buff *skb) {
 
   pid_t pid = bpf_get_current_pid_tgid() >> 32;
 
-  size_t msglen = process_udp_send(skb, &key, pid);
+  size_t msglen = process_udp_send(skb, &key, pid, ETH_P_IPV6);
   if (unlikely(msglen == 0))
     return 0;
 
@@ -138,7 +138,8 @@ int BPF_KPROBE(skb_consume_udp, struct sock *sk, struct sk_buff *skb, int len) {
 
   pid_t pid = bpf_get_current_pid_tgid() >> 32;
 
-  if (!process_udp_recv(true, skb, &key, pid, NULL))
+  if (!process_udp_recv(true, skb, &key, pid,
+                        bpf_ntohs(BPF_CORE_READ(skb, protocol)), NULL))
     return 0;
 
   if (pid > 0) {
@@ -301,9 +302,9 @@ int BPF_KPROBE(ip_local_out, struct net *net, struct sock *sk,
 
   pid_t pid = bpf_get_current_pid_tgid() >> 32;
 
-  size_t msglen = process_l4_skb(skb, &key, pid);
+  size_t msglen = process_l4_skb(skb, &key, pid, ETH_P_IP);
   if (unlikely(msglen == 0)) {
-    sniff_tcp_skb(skb);
+    sniff_tcp_skb(skb, ETH_P_IP);
     return 0;
   }
 
@@ -331,9 +332,9 @@ int BPF_KPROBE(ip6_local_out, struct net *net, struct sock *sk,
 
   pid_t pid = bpf_get_current_pid_tgid() >> 32;
 
-  size_t msglen = process_l4_skb(skb, &key, pid);
+  size_t msglen = process_l4_skb(skb, &key, pid, ETH_P_IPV6);
   if (unlikely(msglen == 0)) {
-    sniff_tcp_skb(skb);
+    sniff_tcp_skb(skb, ETH_P_IPV6);
     return 0;
   }
 
@@ -362,9 +363,9 @@ int BPF_KPROBE(ip_rcv, struct sk_buff *skb, struct net_device *dev,
 
   pid_t pid = bpf_get_current_pid_tgid() >> 32;
 
-  size_t msglen = process_l4_skb(skb, &key, pid);
+  size_t msglen = process_l4_skb(skb, &key, pid, ETH_P_IP);
   if (unlikely(msglen == 0)) {
-    sniff_tcp_skb(skb);
+    sniff_tcp_skb(skb, ETH_P_IP);
     return 0;
   }
 
@@ -392,9 +393,9 @@ int BPF_KPROBE(ipv6_rcv, struct sk_buff *skb, struct net_device *dev,
 
   pid_t pid = bpf_get_current_pid_tgid() >> 32;
 
-  size_t msglen = process_l4_skb(skb, &key, pid);
+  size_t msglen = process_l4_skb(skb, &key, pid, ETH_P_IPV6);
   if (unlikely(msglen == 0)) {
-    sniff_tcp_skb(skb);
+    sniff_tcp_skb(skb, ETH_P_IPV6);
     return 0;
   }
 

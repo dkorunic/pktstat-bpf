@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -273,13 +274,10 @@ func warnOnMultipleCaptureModes() {
 // shares one set of maps, so multi-interface capture needs nothing beyond
 // attaching the same program to each interface.
 func lookupIfaces(names string) []*net.Interface {
-	var ifaces []*net.Interface
+	list := splitIfaceNames(names)
+	ifaces := make([]*net.Interface, 0, len(list))
 
-	for name := range strings.SplitSeq(names, ",") {
-		if name = strings.TrimSpace(name); name == "" {
-			continue
-		}
-
+	for _, name := range list {
 		iface, err := net.InterfaceByName(name)
 		if err != nil {
 			log.Fatalf("Error getting interface %q: %v", name, err)
@@ -293,6 +291,21 @@ func lookupIfaces(names string) []*net.Interface {
 	}
 
 	return ifaces
+}
+
+// splitIfaceNames splits the --iface list, dropping blanks and duplicates: the
+// kernel refuses a second attach of the same program to the same hook, so a
+// repeated name would otherwise abort the run with "file exists".
+func splitIfaceNames(names string) []string {
+	var out []string
+
+	for name := range strings.SplitSeq(names, ",") {
+		if name = strings.TrimSpace(name); name != "" && !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+
+	return out
 }
 
 // runCLI waits for the capture window to close (timeout or signal), then reads
@@ -403,11 +416,9 @@ const percent = 100
 // cumulative and never reset (resetting would race with the programs), so
 // deltas are taken in userspace against the previous snapshot.
 //
-// A partial final interval is still reported when the run ends, unless it is
-// shorter than half an interval: when the timeout lands right after a tick, a
-// millisecond-long window extrapolates one packet to ~1000 pps and could trip
-// --exit-over-pps on noise. When a threshold trips, the run stops right after
-// that report.
+// A partial final interval is still reported when the run ends (see
+// skipFinalInterval for the one exception). When a threshold trips, the run
+// stops right after that report.
 func runInterval(ctx context.Context, pktCount, l7Map, totalCount *ebpf.Map, startTime time.Time) (bool, error) {
 	ticker := time.NewTicker(*interval)
 	defer ticker.Stop()
@@ -418,6 +429,7 @@ func runInterval(ctx context.Context, pktCount, l7Map, totalCount *ebpf.Map, sta
 	)
 
 	last := startTime
+	reported := false
 
 	for {
 		done := false
@@ -433,9 +445,11 @@ func runInterval(ctx context.Context, pktCount, l7Map, totalCount *ebpf.Map, sta
 		dur := max(elapsed.Seconds(), minDuration)
 		last = now
 
-		if done && elapsed < *interval/2 {
+		if skipFinalInterval(done, reported, elapsed, *interval) {
 			return false, nil
 		}
+
+		reported = true
 
 		if !*jsonOutput {
 			fmt.Printf("--- %s ---\n", now.Format(time.RFC3339))
@@ -480,6 +494,17 @@ func runInterval(ctx context.Context, pktCount, l7Map, totalCount *ebpf.Map, sta
 			return exceeded, nil
 		}
 	}
+}
+
+// skipFinalInterval reports whether the closing report of an --interval run
+// should be dropped: only when it is a sliver (under half an interval) *and*
+// an earlier report exists. When the timeout lands right after a tick, a
+// millisecond window extrapolates one packet to ~1000 pps and could trip
+// --exit-over-pps on noise; but when the whole run is shorter than half an
+// interval, that window is the only measurement and must be reported and
+// checked, or the run would print nothing and exit 0.
+func skipFinalInterval(done, reported bool, elapsed, interval time.Duration) bool {
+	return done && reported && elapsed < interval/2
 }
 
 // emitAggregate renders aggregate rows in whichever format was requested and
@@ -562,7 +587,7 @@ func applyMaxEntries(spec *ebpf.CollectionSpec) {
 
 	for _, name := range [...]string{"pkt_count", "sock_info", "flow_app_proto"} {
 		if m, ok := spec.Maps[name]; ok && m != nil {
-			m.MaxEntries = uint32(*maxEntries)
+			m.MaxEntries = uint32(*maxEntries) //nolint:gosec // bounded to MaxUint32 in parseFlags
 		}
 	}
 }

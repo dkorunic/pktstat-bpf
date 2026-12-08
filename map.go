@@ -344,6 +344,7 @@ func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow 
 		Pid:      key.Pid,
 		Comm:     internComm(key.Comm),
 		CGroup:   cGroupToPath(key.Cgroupid),
+		cgroupID: key.Cgroupid,
 	})
 
 	return stats

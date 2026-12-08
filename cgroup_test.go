@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 )
 
 // resetCgroupCacheState gives a test a known starting cache. Callers must not
@@ -277,5 +278,28 @@ func TestCGroupWalkToleratesMissingPath(t *testing.T) {
 
 	if len(mapping) != 0 {
 		t.Errorf("mapping should be empty when root is missing, got %d entries", len(mapping))
+	}
+}
+
+// A lookup right after a walk must not walk again, nor remember the id as
+// unknown: that is what bounds a burst of dead-cgroup ids to one walk per
+// debounce interval while still retrying them later.
+func TestCGroupToPathDebouncesWalks(t *testing.T) { //nolint:paralleltest // mutates the package-global cgroup cache
+	resetCgroupCacheState(t)
+
+	const id uint64 = math.MaxUint64 - 1
+
+	lastCgroupRefreshNano.Store(time.Now().UnixNano())
+
+	if got, want := cGroupToPath(id), unknownCgroupPath(id); got != want {
+		t.Fatalf("cGroupToPath = %q, want placeholder %q", got, want)
+	}
+
+	cGroupCacheLock.RLock()
+	_, remembered := cGroupUnknown[id]
+	cGroupCacheLock.RUnlock()
+
+	if remembered {
+		t.Error("an id skipped by the debounce must be retried later, not marked unknown")
 	}
 }

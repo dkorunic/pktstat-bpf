@@ -8,6 +8,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -106,6 +107,16 @@ func parseFlags() {
 		fmt.Printf("pktstat-bpf %v %v%v, built on: %v\n", GitTag, GitCommit, GitDirty, BuildTime)
 
 		os.Exit(0)
+	}
+
+	// MaxEntries is a uint32: a larger value would silently wrap (2^32+1 → 1).
+	if *maxEntries > math.MaxUint32 {
+		fatalFlagf("invalid --max-entries %d: must be at most %d", *maxEntries, uint64(math.MaxUint32))
+	}
+
+	// time.NewTicker panics on a non-positive interval.
+	if *enableTUI && *refresh <= 0 {
+		fatalFlagf("invalid --refresh %v: must be positive", *refresh)
 	}
 
 	switch *xdpMode {

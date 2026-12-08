@@ -1365,6 +1365,17 @@ func TestFlowDeltas(t *testing.T) {
 		t.Errorf("new flow = %+v, want its full counters", got[1])
 	}
 
+	// A cgroup path that resolves between intervals (placeholder → real
+	// path) is the same flow: identity is the cgroup id, not its text.
+	a := mk(9, 100, 1)
+	a.cgroupID, a.CGroup = 7, "cgroup-id: 7"
+	flowDeltas([]statEntry{a}, &prev, 1, true)
+
+	a.Bytes, a.Packets, a.CGroup = 130, 2, "/system.slice/x.service"
+	if got := flowDeltas([]statEntry{a}, &prev, 1, true); len(got) != 1 || got[0].Bytes != 30 {
+		t.Errorf("renamed cgroup flow = %+v, want a 30-byte delta", got)
+	}
+
 	// Third interval: flow 1 was evicted and re-created with a lower counter;
 	// its whole value is new traffic, not a negative (wrapped) delta.
 	got = flowDeltas([]statEntry{mk(1, 40, 1), mk(3, 10, 1)}, &prev, 1, false)
@@ -1514,5 +1525,34 @@ func TestOutputPlainDir(t *testing.T) {
 	e.Dir = ""
 	if out := outputPlain([]statEntry{e}, false); strings.Contains(out, "dir:") {
 		t.Errorf("unknown direction must be omitted: %q", out)
+	}
+}
+
+func TestParseHostOrPrefixMapped(t *testing.T) {
+	t.Parallel()
+
+	for in, want := range map[string]string{
+		"::ffff:172.16.0.0/108":  "172.16.0.0/12",
+		"::ffff:10.1.2.3/128":    "10.1.2.3/32",
+		"::ffff:192.168.1.7/120": "192.168.1.0/24",
+	} {
+		p, err := parseHostOrPrefix(in)
+		if err != nil || p.String() != want {
+			t.Errorf("parseHostOrPrefix(%q) = %v, %v; want %s", in, p, err, want)
+		}
+	}
+
+	// The userland predicate must now agree with the BPF filter.
+	keep, err := buildFlowFilter("::ffff:10.0.0.0/104", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !keep(statEntry{SrcIP: netip.MustParseAddr(testSrcIP), DstIP: netip.MustParseAddr("192.0.2.1")}) {
+		t.Error("IPv4-mapped prefix must match plain IPv4 rows")
+	}
+
+	if _, err := parseHostOrPrefix("::ffff:0:0/90"); !errors.Is(err, errShortMappedPrefix) {
+		t.Errorf("mapped prefix shorter than /96: err = %v, want errShortMappedPrefix", err)
 	}
 }

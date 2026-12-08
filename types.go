@@ -25,6 +25,11 @@ type statEntry struct {
 	Pid      int32      `json:"pid,omitempty"`
 	SrcPort  uint16     `json:"srcPort"`
 	DstPort  uint16     `json:"dstPort"`
+
+	// cgroupID is the raw id behind CGroup. Flow identity across snapshots
+	// (flowDeltas) keys on it rather than on CGroup, whose text can change
+	// from the "cgroup-id: N" placeholder to the real path once resolved.
+	cgroupID uint64
 }
 
 type kprobeHook struct {
