@@ -11,7 +11,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"net/netip"
 	"os"
 	"slices"
 	"strconv"
@@ -41,6 +43,7 @@ const (
 	protoGRE    = "GRE"
 	protoOSPF   = "OSPFIGP"
 	protoARP    = "ARP"
+	protoRetx   = "TCP-RETX"
 )
 
 // processMap processes a given ebpf.Map object by iterating over all its entries,
@@ -420,14 +423,33 @@ func parseBitrate(s string) (float64, error) {
 	return v * mult, nil
 }
 
-// exceedsBitrate reports whether any aggregate row is strictly above limit.
+var errBitrateAsPPS = errors.New("a packet rate takes a count such as 50k, not a bitrate")
+
+// parsePacketRate parses a packets-per-second threshold such as "50000",
+// "50k", "1.5M" or "50kpps". It shares parseBitrate's decimal suffixes, but a
+// bitrate unit is rejected outright: "100Mbps" pasted into --exit-over-pps
+// would otherwise be read as 100 Mpps and silently never fire.
+func parsePacketRate(s string) (float64, error) {
+	num := strings.ToLower(strings.TrimSpace(s))
+	if strings.HasSuffix(num, "bps") {
+		return 0, errBitrateAsPPS
+	}
+
+	return parseBitrate(strings.TrimSuffix(num, "pps"))
+}
+
+// aggBitrate and aggPPS select the rate an --exit-over* threshold applies to.
+func aggBitrate(e aggEntry) float64 { return e.Bitrate }
+func aggPPS(e aggEntry) float64     { return e.Pps }
+
+// exceedsRate reports whether any aggregate row's rate is strictly above limit.
 //
 // "Any row" is what makes this useful with --aggregate-by: the check fires
 // when a single cgroup or process crosses the line, rather than only when the
 // combined traffic does. With a plain --aggregate there is one row anyway.
-func exceedsBitrate(agg []aggEntry, limit float64) bool {
+func exceedsRate(agg []aggEntry, limit float64, rate func(aggEntry) float64) bool {
 	for i := range agg {
-		if agg[i].Bitrate > limit {
+		if rate(agg[i]) > limit {
 			return true
 		}
 	}
@@ -435,16 +457,62 @@ func exceedsBitrate(agg []aggEntry, limit float64) bool {
 	return false
 }
 
+// hasL4Ports reports whether SrcPort/DstPort hold real ports for this row.
+// ICMP, ESP/AH, GRE, OSPF and ARP pack unrelated metadata into those fields,
+// so port filters and port grouping must ignore them.
+func hasL4Ports(proto string) bool {
+	return proto == protoTCP || proto == protoUDP || proto == protoRetx
+}
+
+// portKey renders a port with its protocol ("443/TCP"), since the same number
+// over TCP and UDP is usually a different service. Empty when there is no port.
+func portKey(proto string, port uint16) string {
+	if !hasL4Ports(proto) {
+		return ""
+	}
+
+	return strconv.FormatUint(uint64(port), 10) + "/" + proto
+}
+
+// Prefix lengths for the srcnet/dstnet grouping: the conventional smallest
+// routed allocation for each family, which is what a DoS source usually is.
+const (
+	netKeyBits4 = 24
+	netKeyBits6 = 64
+)
+
+// netKey maps an address to its enclosing /24 (IPv4) or /64 (IPv6).
+func netKey(a netip.Addr) string {
+	if !a.IsValid() {
+		return "" // grouped under aggUnknown
+	}
+
+	bits := netKeyBits6
+	if a.Is4() {
+		bits = netKeyBits4
+	}
+
+	p, _ := a.Prefix(bits) // cannot fail: valid address, bits within its length
+
+	return p.String()
+}
+
 // aggKeyFuncs maps an --aggregate-by name to its grouping accessor. Keeping
 // the table and the flag help text derived from the same source means a new
 // key never needs a matching edit in flags.go.
 var aggKeyFuncs = map[string]func(statEntry) string{
-	"cgroup": func(e statEntry) string { return e.CGroup },
-	"comm":   func(e statEntry) string { return e.Comm },
-	"proto":  func(e statEntry) string { return e.Proto },
-	"srcip":  func(e statEntry) string { return e.SrcIP.String() },
-	"dstip":  func(e statEntry) string { return e.DstIP.String() },
-	"pid":    func(e statEntry) string { return strconv.FormatInt(int64(e.Pid), 10) },
+	"cgroup":  func(e statEntry) string { return e.CGroup },
+	"comm":    func(e statEntry) string { return e.Comm },
+	"proto":   func(e statEntry) string { return e.Proto },
+	"srcip":   func(e statEntry) string { return e.SrcIP.String() },
+	"dstip":   func(e statEntry) string { return e.DstIP.String() },
+	"pid":     func(e statEntry) string { return strconv.FormatInt(int64(e.Pid), 10) },
+	"l7":      func(e statEntry) string { return e.AppProto },
+	"srcport": func(e statEntry) string { return portKey(e.Proto, e.SrcPort) },
+	"dstport": func(e statEntry) string { return portKey(e.Proto, e.DstPort) },
+	"srcnet":  func(e statEntry) string { return netKey(e.SrcIP) },
+	"dstnet":  func(e statEntry) string { return netKey(e.DstIP) },
+	"pair":    func(e statEntry) string { return e.SrcIP.String() + " -> " + e.DstIP.String() },
 }
 
 // aggregateKeys returns the valid --aggregate-by names in stable order, for
@@ -475,25 +543,19 @@ func aggKeyFunc(name string) (func(statEntry) string, bool) {
 // key, sorted by bytes descending with the key as tie-break so output is
 // deterministic despite Go's randomised map iteration order.
 //
-// Bitrate is summed rather than recomputed: addStats divides by the same run
-// duration for every row, so sum(8*bytes_i/dur) is exactly 8*sum(bytes_i)/dur
-// and we avoid plumbing the duration down here. That identity breaks the day
-// duration becomes per-row — recompute from Bytes if that ever changes.
-func aggregateStats(stats []statEntry, keyOf func(statEntry) string) []aggEntry {
+// Rates are recomputed from the summed counters over dur rather than summed
+// per row, so the result stays right when the rows are interval deltas.
+func aggregateStats(stats []statEntry, keyOf func(statEntry) string, dur float64) []aggEntry {
 	if keyOf == nil {
-		var (
-			total aggEntry
-			flows uint64
-		)
+		total := aggEntry{Flows: new(uint64)}
 
 		for i := range stats {
 			total.Bytes += stats[i].Bytes
 			total.Packets += stats[i].Packets
-			total.Bitrate += stats[i].Bitrate
-			flows++
+			*total.Flows++
 		}
 
-		total.Flows = &flows
+		total.setRates(dur)
 
 		return []aggEntry{total}
 	}
@@ -514,12 +576,13 @@ func aggregateStats(stats []statEntry, keyOf func(statEntry) string) []aggEntry 
 
 		e.Bytes += stats[i].Bytes
 		e.Packets += stats[i].Packets
-		e.Bitrate += stats[i].Bitrate
 		*e.Flows++
 	}
 
 	out := make([]aggEntry, 0, len(byKey))
+
 	for _, e := range byKey {
+		e.setRates(dur)
 		out = append(out, *e)
 	}
 
@@ -553,6 +616,8 @@ func outputAggPlain(m []aggEntry) string {
 
 		sb.WriteString("bitrate: ")
 		sb.WriteString(formatBitrate(v.Bitrate))
+		sb.WriteString(", pps: ")
+		sb.WriteString(strconv.FormatFloat(v.Pps, 'f', 2, 64))
 		sb.WriteString(", packets: ")
 		sb.WriteString(strconv.FormatUint(v.Packets, 10))
 		sb.WriteString(", bytes: ")
@@ -568,4 +633,223 @@ func outputAggPlain(m []aggEntry) string {
 	}
 
 	return sb.String()
+}
+
+// lossWarnShare is the unattributed byte share above which a per-flow report
+// warns that LRU eviction dropped flows. Below it the gap is noise from
+// traffic counted between the two map reads.
+const lossWarnShare = 0.01
+
+// unattributedShare returns the fraction of total bytes that no per-flow row
+// accounts for. total comes from the eviction-proof total_count array, so a
+// gap means pkt_count evicted flows (with their counters) under churn. Pass
+// the rows before any filter, or filtered-out flows would count as lost.
+func unattributedShare(total uint64, rows []statEntry) float64 {
+	var sum uint64
+	for i := range rows {
+		sum += rows[i].Bytes
+	}
+
+	if total == 0 || sum >= total {
+		return 0
+	}
+
+	return float64(total-sum) / float64(total)
+}
+
+// topRows truncates already-sorted rows to --top; n == 0 keeps all of them.
+func topRows[T any](rows []T, n uint) []T {
+	if n == 0 || uint(len(rows)) <= n {
+		return rows
+	}
+
+	return rows[:n]
+}
+
+// filterRows drops rows rejected by keep in place; a nil keep keeps all.
+func filterRows(rows []statEntry, keep func(statEntry) bool) []statEntry {
+	if keep == nil {
+		return rows
+	}
+
+	return slices.DeleteFunc(rows, func(e statEntry) bool { return !keep(e) })
+}
+
+// buildFlowFilter compiles the --host, --port and --proto flags into one
+// predicate. Each flag takes a comma-separated list and matches if any entry
+// does; flags combine with AND. Returns nil when no filter is set, so callers
+// can skip the per-row call entirely.
+func buildFlowFilter(hosts, ports, protos string) (func(statEntry) bool, error) {
+	var (
+		prefixes  []netip.Prefix
+		portSet   map[uint16]struct{}
+		protoList []string
+	)
+
+	for f := range strings.SplitSeq(hosts, ",") {
+		if f = strings.TrimSpace(f); f == "" {
+			continue
+		}
+
+		p, err := parseHostOrPrefix(f)
+		if err != nil {
+			return nil, err
+		}
+
+		prefixes = append(prefixes, p)
+	}
+
+	for f := range strings.SplitSeq(ports, ",") {
+		if f = strings.TrimSpace(f); f == "" {
+			continue
+		}
+
+		n, err := strconv.ParseUint(f, 10, 16)
+		if err != nil {
+			return nil, fmt.Errorf("port %q: %w", f, err)
+		}
+
+		if portSet == nil {
+			portSet = make(map[uint16]struct{})
+		}
+
+		portSet[uint16(n)] = struct{}{}
+	}
+
+	for f := range strings.SplitSeq(protos, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			protoList = append(protoList, f)
+		}
+	}
+
+	if prefixes == nil && portSet == nil && protoList == nil {
+		return nil, nil //nolint:nilnil // nil predicate means "no filter"
+	}
+
+	return func(e statEntry) bool {
+		if prefixes != nil && !slices.ContainsFunc(prefixes, func(p netip.Prefix) bool {
+			return p.Contains(e.SrcIP) || p.Contains(e.DstIP)
+		}) {
+			return false
+		}
+
+		if portSet != nil {
+			if !hasL4Ports(e.Proto) {
+				return false
+			}
+
+			_, src := portSet[e.SrcPort]
+			_, dst := portSet[e.DstPort]
+
+			if !src && !dst {
+				return false
+			}
+		}
+
+		return protoList == nil || slices.ContainsFunc(protoList, func(p string) bool {
+			return strings.EqualFold(p, e.Proto)
+		})
+	}, nil
+}
+
+// parseHostOrPrefix accepts a bare address as a single-host prefix, so
+// --host 10.0.0.1 and --host 10.0.0.0/8 both work. Prefixes are masked, so a
+// sloppy 10.1.2.3/8 still means 10.0.0.0/8.
+func parseHostOrPrefix(s string) (netip.Prefix, error) {
+	if strings.Contains(s, "/") {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("host %q: %w", s, err)
+		}
+
+		return p.Masked(), nil
+	}
+
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("host %q: %w", s, err)
+	}
+
+	a = a.Unmap()
+
+	return netip.PrefixFrom(a, a.BitLen()), nil
+}
+
+// flowID identifies a per-flow row across snapshots for --interval deltas.
+// AppProto is deliberately absent: it can appear mid-flow once the L7 sniffer
+// sees a payload, and that must not look like a brand-new flow.
+type flowID struct {
+	SrcIP   netip.Addr
+	DstIP   netip.Addr
+	Proto   string
+	Comm    string
+	CGroup  string
+	Pid     int32
+	SrcPort uint16
+	DstPort uint16
+}
+
+// flowCounters is the cumulative state remembered per flow between intervals.
+type flowCounters struct {
+	bytes, packets uint64
+}
+
+// flowDeltas turns cumulative per-flow rows into per-interval deltas in place,
+// recomputing rates over dur and dropping flows idle for the whole interval.
+// prev is replaced with this snapshot's counters, so flows that vanished
+// (closed or evicted) stop being tracked — unless partial is set, meaning the
+// map read aborted midway: a flow absent from a partial read may still exist,
+// and forgetting it would replay its whole counter as one false spike later.
+//
+// A counter lower than last time means pkt_count evicted the flow and it was
+// re-created; its whole current value is then new traffic.
+func flowDeltas(rows []statEntry, prev *map[flowID]flowCounters, dur float64, partial bool) []statEntry {
+	next := make(map[flowID]flowCounters, len(rows))
+
+	if partial {
+		maps.Copy(next, *prev)
+	}
+
+	for i := range rows {
+		e := &rows[i]
+		id := flowID{
+			SrcIP: e.SrcIP, DstIP: e.DstIP, Proto: e.Proto, Comm: e.Comm,
+			CGroup: e.CGroup, Pid: e.Pid, SrcPort: e.SrcPort, DstPort: e.DstPort,
+		}
+		cur := flowCounters{bytes: e.Bytes, packets: e.Packets}
+		next[id] = cur
+
+		if p, ok := (*prev)[id]; ok && cur.bytes >= p.bytes && cur.packets >= p.packets {
+			e.Bytes -= p.bytes
+			e.Packets -= p.packets
+		}
+
+		e.Bitrate = bitsPerByte * float64(e.Bytes) / dur
+	}
+
+	*prev = next
+
+	return slices.DeleteFunc(rows, func(e statEntry) bool { return e.Packets == 0 })
+}
+
+// protoSort and appProtoSort order rows by protocol name, busiest first
+// within a protocol, for the TUI's grouping-at-a-glance sort keys.
+func protoSort(stats []statEntry) {
+	slices.SortFunc(stats, func(a, b statEntry) int {
+		if c := strings.Compare(a.Proto, b.Proto); c != 0 {
+			return c
+		}
+
+		return cmp.Compare(b.Bitrate, a.Bitrate)
+	})
+}
+
+func appProtoSort(stats []statEntry) {
+	slices.SortFunc(stats, func(a, b statEntry) int {
+		if c := strings.Compare(a.AppProto, b.AppProto); c != 0 {
+			return c
+		}
+
+		return cmp.Compare(b.Bitrate, a.Bitrate)
+	})
 }

@@ -207,27 +207,48 @@ NAME
   pktstat-bpf
 
 FLAGS
-  -?, --help                  display help
-  -j, --json                  if true, output in JSON format
-  -c, --cgroup STRING         the path to a CGroup V2 to measure statistics on
-  -x, --xdp                   if true, use XDP instead of TC (this disables egress statistics)
-  -k, --kprobes               if true, use KProbes for per-process TCP/UDP statistics
-  -g, --tui                   if true, enable TUI
-      --version               display program version
-  -i, --iface STRING          interface to read from (default: eth0)
-      --xdp_mode STRING       XDP attach mode (auto, generic, native or offload; native and offload require NIC driver support) (default: auto)
-  -r, --refresh DURATION      refresh interval in TUI (default: 1s)
-  -t, --timeout DURATION      timeout for packet capture in CLI (default: 10m0s)
-      --max-entries UINT      override pkt_count map max_entries (0 = compile-time default) (default: 0)
-      --no-arp                disable ARP capture in TC/XDP modes (skips parse_arp dispatch)
-  -a, --aggregate             if true, output aggregate totals instead of per-flow rows
-      --aggregate-by STRING   aggregate grouped by a key (implies --aggregate); one of: cgroup, comm, dstip, pid, proto, srcip
-      --exit-over STRING      exit with status 2 if the aggregate bitrate exceeds this threshold, e.g. 100Mbps (implies --aggregate)
+  -?, --help                   display help
+  -j, --json                   if true, output in JSON format
+  -c, --cgroup STRING          the path to a CGroup V2 to measure statistics on
+  -x, --xdp                    if true, use XDP instead of TC (this disables egress statistics)
+  -k, --kprobes                if true, use KProbes for per-process TCP/UDP/ICMP statistics
+  -g, --tui                    if true, enable TUI
+      --version                display program version
+  -i, --iface STRING           interface(s) to read from, comma-separated (TC/XDP) (default: eth0)
+      --xdp_mode STRING        XDP attach mode (auto, generic, native or offload; native and offload require NIC driver support) (default: auto)
+  -r, --refresh DURATION       refresh interval in TUI (default: 1s)
+  -t, --timeout DURATION       timeout for packet capture in CLI (0 = run until interrupted) (default: 10m0s)
+      --interval DURATION      in CLI, print per-interval deltas every DURATION instead of one report at exit (0 = disabled) (default: 0s)
+      --max-entries UINT       override pkt_count, flow_app_proto and sock_info map max_entries (0 = compile-time default) (default: 0)
+      --top UINT               show only the top N rows (0 = all) (default: 0)
+      --no-arp                 disable ARP capture in TC/XDP modes (skips parse_arp dispatch)
+  -a, --aggregate              if true, output aggregate totals instead of per-flow rows
+      --aggregate-by STRING    aggregate grouped by a key (implies --aggregate); one of: cgroup, comm, dstip, dstnet, dstport, l7, pair, pid, proto, srcip, srcnet, srcport
+      --exit-over STRING       exit with status 2 if the aggregate bitrate exceeds this threshold, e.g. 100Mbps (implies --aggregate)
+      --exit-over-pps STRING   exit with status 2 if the aggregate packet rate exceeds this threshold, e.g. 50k (implies --aggregate)
+      --host STRING            only show flows whose source or destination is in these comma-separated IPs/CIDRs
+      --port STRING            only show TCP/UDP flows whose source or destination port is in this comma-separated list
+      --proto STRING           only show flows of these comma-separated protocols, e.g. tcp,udp,icmpv4
 ```
 
-Use `--iface` to specify the network interface to capture on.
+Use `--iface` to specify the network interface to capture on. In TC and XDP modes it takes a comma-separated list (`--iface eth0,eth1`); every interface feeds the same counters, so the report covers all of them.
 
-`--timeout` stops the program after the specified duration. You can also interrupt it at any time with Ctrl-C, SIGTERM, or SIGINT.
+`--timeout` stops the program after the specified duration (`0` runs until interrupted). You can also interrupt it at any time with Ctrl-C, SIGTERM, or SIGINT.
+
+Every flag can also be set from an environment variable named `PKTSTAT_` plus the long flag name in upper case, with hyphens turned into underscores: `PKTSTAT_MAX_ENTRIES=262144`, `PKTSTAT_IFACE=eth1`. This suits systemd units and container specs. A flag given on the command line takes precedence over the variable.
+
+`--top N` limits the output to the N busiest rows, for per-flow and `--aggregate-by` output and in the TUI.
+
+`--host`, `--port` and `--proto` filter the flows shown. Each takes a comma-separated list and matches if any entry does, and when you combine them a flow must pass all of them:
+
+```shell
+# PostgreSQL traffic to or from the 10.0.0.0/8 network only
+pktstat-bpf --host 10.0.0.0/8 --port 5432 --proto tcp
+```
+
+`--host` accepts addresses and CIDR prefixes, matched against either end of the flow. `--port` only matches TCP and UDP, because ICMP, IPsec, GRE, OSPF and ARP use the port fields for other metadata. `--proto` takes the protocol names shown in the output, case-insensitive (`tcp`, `udp`, `icmpv4`, `ipv6-icmp`, `gre`, …). Filters apply in userspace: the kernel still counts every flow, so the filters cut the output, not the map churn.
+
+When the per-flow map is too small for the number of flows, its LRU eviction discards flows together with their counters. pktstat-bpf compares the flow rows against its eviction-proof grand total, and when more than 1% of the bytes belong to no row it prints a warning on stderr (shown in the TUI status line too) suggesting a larger `--max-entries`.
 
 `--tui` switches to a simple interactive TUI designed for continuous monitoring. The following keyboard shortcuts are available:
 
@@ -242,6 +263,13 @@ Use `--iface` to specify the network interface to capture on.
 | `2`       | Sort by byte count        |
 | `3`       | Sort by source IP         |
 | `4`       | Sort by destination IP    |
+| `5`       | Sort by protocol          |
+| `6`       | Sort by L7 protocol       |
+| `p`       | Pause / resume refreshing |
+| `a`       | Cycle through grouped views (each `--aggregate-by` key), then back to per-flow |
+| `/`       | Filter rows by a substring of any column; `Enter` applies, `Esc` clears |
+
+`--aggregate-by KEY` with `--tui` opens on that grouped view. `--top` and the `--host`/`--port`/`--proto` filters apply in the TUI as well.
 
 `--json` outputs traffic statistics in JSON format.
 
@@ -267,13 +295,13 @@ pktstat-bpf --cgroup /sys/fs/cgroup/mygroup --timeout 5s --aggregate --json
 ```
 
 ```json
-[{ "bytes": 12345678, "packets": 4711, "bitrate": 19753084.8 }]
+[{ "bytes": 12345678, "packets": 4711, "bitrate": 19753084.8, "pps": 942.2 }]
 ```
 
 Output is always a JSON **array**, so `jq '.[0].bytes'` works whether or not you group. In plain mode the same run prints one line:
 
 ```
-bitrate: 19.75 Mbps, packets: 4711, bytes: 12345678
+bitrate: 19.75 Mbps, pps: 942.20, packets: 4711, bytes: 12345678
 ```
 
 `--aggregate` is more than a convenience wrapper around `awk`. It flips a load-time constant that makes the verifier fold away every per-flow write, so the eBPF programs stop updating the `pkt_count` hash and stop running the L7 sniffer altogether, and counting collapses to a single per-CPU array increment. That has two consequences:
@@ -283,24 +311,47 @@ bitrate: 19.75 Mbps, packets: 4711, bytes: 12345678
 
 Because no per-flow rows are materialised, a `--aggregate` total reports no `flows` field at all — the count is unknown rather than zero.
 
-`--aggregate-by <key>` groups the totals instead of collapsing them completely, by `cgroup`, `comm`, `pid`, `proto`, `srcip`, or `dstip`. It implies `--aggregate`:
+`--aggregate-by <key>` groups the totals instead of collapsing them completely. It implies `--aggregate`. The keys are:
+
+| Key | Groups by |
+| --- | --- |
+| `cgroup`, `comm`, `pid` | process attribution (KProbes and cgroup modes) |
+| `proto`, `l7` | L4 protocol, detected L7 protocol |
+| `srcip`, `dstip`, `pair` | source address, destination address, or the `src -> dst` pair |
+| `srcnet`, `dstnet` | enclosing `/24` (IPv4) or `/64` (IPv6), which helps spot a DoS source spread over one network |
+| `srcport`, `dstport` | port with protocol, e.g. `443/TCP`; only TCP and UDP rows have one |
+
+For example:
 
 ```shell
 pktstat-bpf --kprobes --timeout 5s --aggregate-by comm
 ```
 
 ```
-key: curl, bitrate: 6.00 Kbps, packets: 7, bytes: 750, flows: 2
-key: dig, bitrate: 2.00 Kbps, packets: 3, bytes: 250, flows: 1
+key: curl, bitrate: 6.00 Kbps, pps: 7.00, packets: 7, bytes: 750, flows: 2
+key: dig, bitrate: 2.00 Kbps, pps: 3.00, packets: 3, bytes: 250, flows: 1
 ```
 
-Grouping needs the per-flow rows to attribute traffic, so `--aggregate-by` keeps the normal capture path and sums in userspace. It therefore carries the same LRU caveat as regular output, and it *does* report `flows`. Rows whose grouping field is empty — for example `--aggregate-by cgroup` in TC or XDP mode, which have no cgroup attribution — are collected under the key `unknown`.
+Grouping needs the per-flow rows to attribute traffic, so `--aggregate-by` keeps the normal capture path and sums in userspace. It therefore carries the same LRU caveat as regular output, and it *does* report `flows`. The same is true of `--aggregate` combined with `--host`, `--port` or `--proto`: filtering needs the per-flow rows too. Rows whose grouping field is empty — for example `--aggregate-by cgroup` in TC or XDP mode, which have no cgroup attribution — are collected under the key `unknown`.
 
-Both forms are CLI-only; `--aggregate` is ignored with `--tui`.
+A plain `--aggregate` is ignored with `--tui`, while `--aggregate-by` chooses the TUI's starting view.
+
+### Interval output
+
+By default, pktstat-bpf prints one report when the capture window closes. `--interval DURATION` instead prints a report every interval that covers only the traffic since the previous one, so one long-running process can feed a log shipper or a monitoring pipeline without reloading the eBPF programs for each sample (for XDP, reloading can reset the NIC):
+
+```shell
+# One JSON array per line every 10 seconds, until interrupted
+pktstat-bpf --interval 10s --timeout 0 --json --aggregate-by srcnet --top 20
+```
+
+In JSON mode each interval is one array on one line (JSON Lines). In plain mode each report starts with a `--- <RFC 3339 timestamp> ---` header. Flows with no traffic in an interval are left out, and when the run ends a final, partial interval is still printed. Remember the default `--timeout` of 10 minutes: pass `--timeout 0` to run indefinitely.
+
+The kernel counters are cumulative and are never reset, because resetting them would race with the eBPF programs. pktstat-bpf instead subtracts the previous snapshot in userspace. When LRU eviction drops a flow and it reappears with a smaller counter, all of its new count is treated as traffic in the current interval.
 
 ### Exit-code thresholds
 
-`--exit-over <bitrate>` turns the threshold comparison itself into the exit status, so a monitoring script needs no parsing at all:
+`--exit-over <bitrate>` and `--exit-over-pps <rate>` turn the threshold comparison itself into the exit status, so a monitoring script needs no parsing at all:
 
 ```shell
 pktstat-bpf --cgroup /sys/fs/cgroup/mygroup --timeout 5s --exit-over 100Mbps || alert
@@ -314,7 +365,15 @@ pktstat-bpf --cgroup /sys/fs/cgroup/mygroup --timeout 5s --exit-over 100Mbps || 
 
 `2` rather than `1` for the exceeded case is deliberate: a permissions or attach failure must not be indistinguishable from a genuine traffic spike, or a broken run would page someone about bandwidth. The split follows the Nagios-plugin convention, where `2` is CRITICAL and a non-result is its own status.
 
-The threshold accepts the same units `pktstat-bpf` prints — `100Mbps`, `1.5 Gbps`, `2G`, or a bare `1000000` for bits per second — so a figure from earlier output can be pasted straight back in. It implies `--aggregate`, and the statistics are still printed normally, so you can log the measured value and branch on the status from one run.
+The bitrate threshold accepts the same units `pktstat-bpf` prints, such as `100Mbps`, `1.5 Gbps`, `2G`, or a bare `1000000` for bits per second, so you can paste in a figure from earlier output. Both flags imply `--aggregate`, and the statistics are still printed normally, so one run both logs the measured value and sets the status you branch on.
+
+`--exit-over-pps` checks packets per second instead and accepts `50000`, `50k`, `1.5M` or `50kpps`. That catches floods of small packets, such as a SYN flood, which move many packets but few bytes and so never trip a bitrate limit. A bitrate unit such as `100Mbps` is rejected rather than read as a packet rate. When both flags are given, the run exits with `2` if either threshold is exceeded.
+
+```shell
+pktstat-bpf --timeout 5s --exit-over-pps 100k || alert "packet flood"
+```
+
+With `--interval`, thresholds are checked after every interval, and the first interval that exceeds one ends the run with status `2`. That gives you a watch-until-spike loop. `--top` only trims what is printed: a group that is over the threshold still trips it even when it is not displayed.
 
 It also composes with `--aggregate-by`, where it fires if **any** single group is over the line rather than only when the combined total is:
 

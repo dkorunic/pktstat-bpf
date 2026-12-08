@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -183,10 +184,7 @@ func run() int {
 
 	// XDP
 	case *useXDP:
-		iface, err := net.InterfaceByName(*ifname)
-		if err != nil {
-			log.Fatalf("Error getting interface %q: %v", *ifname, err)
-		}
+		ifaces := lookupIfaces(*ifname)
 
 		xdpSpec := loadAndPatchSpec("XDP", loadXdp, 0)
 
@@ -201,14 +199,11 @@ func run() int {
 		l7Map = objsXDP.FlowAppProto
 		totalCount = objsXDP.TotalCount
 
-		links = startXDP(objsXDP, iface, links)
+		links = startXDP(objsXDP, ifaces, links)
 
 	// TC (default)
 	default:
-		iface, err := net.InterfaceByName(*ifname)
-		if err != nil {
-			log.Fatalf("Error getting interface %q: %v", *ifname, err)
-		}
+		ifaces := lookupIfaces(*ifname)
 
 		tcSpec := loadAndPatchSpec("TC", loadTc, 0)
 
@@ -223,7 +218,7 @@ func run() int {
 		l7Map = objsTC.FlowAppProto
 		totalCount = objsTC.TotalCount
 
-		links = startTC(objsTC, iface, links)
+		links = startTC(objsTC, ifaces, links)
 	}
 
 	c1, cancel := context.WithCancel(context.Background())
@@ -232,7 +227,7 @@ func run() int {
 	startTime := time.Now()
 
 	if *enableTUI {
-		drawTUI(pktCount, l7Map, startTime)
+		drawTUI(pktCount, l7Map, totalCount, startTime)
 
 		return 0
 	}
@@ -274,12 +269,39 @@ func warnOnMultipleCaptureModes() {
 	}
 }
 
+// lookupIfaces resolves the comma-separated --iface list. Every attachment
+// shares one set of maps, so multi-interface capture needs nothing beyond
+// attaching the same program to each interface.
+func lookupIfaces(names string) []*net.Interface {
+	var ifaces []*net.Interface
+
+	for name := range strings.SplitSeq(names, ",") {
+		if name = strings.TrimSpace(name); name == "" {
+			continue
+		}
+
+		iface, err := net.InterfaceByName(name)
+		if err != nil {
+			log.Fatalf("Error getting interface %q: %v", name, err)
+		}
+
+		ifaces = append(ifaces, iface)
+	}
+
+	if len(ifaces) == 0 {
+		log.Fatalf("Error: no interface given in --iface %q", names)
+	}
+
+	return ifaces
+}
+
 // runCLI waits for the capture window to close (timeout or signal), then reads
-// the counters once and renders them. Split out of run so that run stays a
+// the counters once and renders them — or, with --interval, renders a delta
+// report every interval until then. Split out of run so that run stays a
 // mode-selection switch and neither function trips the complexity limit.
 //
-// The bool reports whether --exit-over was tripped; it is always false when
-// that flag is unset or the output is not aggregated.
+// The bool reports whether an --exit-over* threshold was tripped; it is
+// always false when those flags are unset or the output is not aggregated.
 func runCLI(ctx context.Context, cancel context.CancelFunc,
 	pktCount, l7Map, totalCount *ebpf.Map, startTime time.Time,
 ) (bool, error) {
@@ -304,6 +326,10 @@ func runCLI(ctx context.Context, cancel context.CancelFunc,
 		}()
 	}
 
+	if *interval > 0 {
+		return runInterval(ctx, pktCount, l7Map, totalCount, startTime)
+	}
+
 	<-ctx.Done()
 
 	// Totals-only: the BPF programs never populated pkt_count, so skip the
@@ -318,40 +344,155 @@ func runCLI(ctx context.Context, cancel context.CancelFunc,
 		return emitAggregate([]aggEntry{total}), nil
 	}
 
-	m, err := processMap(pktCount, l7Map, startTime, bitrateSort, nil)
+	m, err := readFlows(pktCount, l7Map, totalCount, startTime, bitrateSort)
 	if err != nil {
-		// LRU per-CPU iteration can abort under churn; anything else is fatal.
-		if !errors.Is(err, ebpf.ErrIterationAborted) {
-			return false, err
-		}
-
-		_, _ = fmt.Fprint(os.Stderr, "Iteration aborted while reading eBPF map, output may be incomplete\n")
+		return false, err
 	}
+
+	m = filterRows(m, flowFilter)
 
 	switch {
 	case *aggregate:
-		return emitAggregate(aggregateStats(m, aggregateKeyFn)), nil
+		return emitAggregate(aggregateStats(m, aggregateKeyFn, runDuration(startTime))), nil
 	case *jsonOutput:
-		outputJSON(m)
+		outputJSON(topRows(m, *topN))
 	default:
-		fmt.Print(outputPlain(m, *useKProbes || *useCGroup != ""))
+		fmt.Print(outputPlain(topRows(m, *topN), *useKProbes || *useCGroup != ""))
 	}
 
 	return false, nil
 }
 
+// readFlows reads and sorts the per-flow rows and warns on stderr when the
+// eviction-proof total shows that pkt_count lost flows to LRU eviction.
+//
+// The total is read *before* the flows: traffic keeps flowing while we read,
+// so the flow sum can only come out higher than the earlier total, never
+// lower. That ordering means ongoing traffic cannot fake a loss warning.
+func readFlows(pktCount, l7Map, totalCount *ebpf.Map, startTime time.Time,
+	sortFunc func([]statEntry),
+) ([]statEntry, error) {
+	total, totalErr := readTotals(totalCount, startTime)
+
+	m, err := processMap(pktCount, l7Map, startTime, sortFunc, nil)
+	if err != nil {
+		// LRU per-CPU iteration can abort under churn; anything else is fatal.
+		if !errors.Is(err, ebpf.ErrIterationAborted) {
+			return nil, err
+		}
+
+		_, _ = fmt.Fprint(os.Stderr, "Iteration aborted while reading eBPF map, output may be incomplete\n")
+	}
+
+	if totalErr == nil {
+		if share := unattributedShare(total.Bytes, m); share > lossWarnShare {
+			_, _ = fmt.Fprintf(os.Stderr,
+				"Warning: %.1f%% of bytes are not attributed to any flow (LRU eviction); raise --max-entries\n",
+				percent*share)
+		}
+	}
+
+	return m, nil
+}
+
+// percent scales a [0,1] share for display.
+const percent = 100
+
+// runInterval prints one report per --interval tick until ctx ends, each
+// covering only the traffic since the previous tick. The BPF counters are
+// cumulative and never reset (resetting would race with the programs), so
+// deltas are taken in userspace against the previous snapshot.
+//
+// A partial final interval is still reported when the run ends. When an
+// --exit-over* threshold trips, the run stops right after that report.
+func runInterval(ctx context.Context, pktCount, l7Map, totalCount *ebpf.Map, startTime time.Time) (bool, error) {
+	ticker := time.NewTicker(*interval)
+	defer ticker.Stop()
+
+	var (
+		prevFlows = make(map[flowID]flowCounters)
+		prevTotal aggEntry
+	)
+
+	last := startTime
+
+	for {
+		done := false
+
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			done = true
+		}
+
+		now := time.Now()
+		dur := max(now.Sub(last).Seconds(), minDuration)
+		last = now
+
+		if !*jsonOutput {
+			fmt.Printf("--- %s ---\n", now.Format(time.RFC3339))
+		}
+
+		var exceeded bool
+
+		if aggregateTotalsOnly() {
+			total, err := readTotals(totalCount, startTime)
+			if err != nil {
+				return false, err
+			}
+
+			delta := aggEntry{Bytes: total.Bytes - prevTotal.Bytes, Packets: total.Packets - prevTotal.Packets}
+			prevTotal = total
+
+			delta.setRates(dur)
+
+			exceeded = emitAggregate([]aggEntry{delta})
+		} else {
+			m, err := processMap(pktCount, l7Map, startTime, func([]statEntry) {}, nil)
+
+			partial := errors.Is(err, ebpf.ErrIterationAborted)
+			if err != nil && !partial {
+				return false, err
+			}
+
+			m = filterRows(flowDeltas(m, &prevFlows, dur, partial), flowFilter)
+			bitrateSort(m)
+
+			switch {
+			case *aggregate:
+				exceeded = emitAggregate(aggregateStats(m, aggregateKeyFn, dur))
+			case *jsonOutput:
+				outputJSON(topRows(m, *topN))
+			default:
+				fmt.Print(outputPlain(topRows(m, *topN), *useKProbes || *useCGroup != ""))
+			}
+		}
+
+		if exceeded || done {
+			return exceeded, nil
+		}
+	}
+}
+
 // emitAggregate renders aggregate rows in whichever format was requested and
-// reports whether any of them tripped the --exit-over threshold. Output always
-// happens first, so a script can log the measured figure and branch on the
-// exit code from the same run.
+// reports whether any of them tripped an --exit-over* threshold. Thresholds
+// are checked against every row before --top trims the output, so a group
+// that is cut from the display still trips the alarm. Output always happens
+// first, so a script can log the measured figure and branch on the exit code
+// from the same run.
 func emitAggregate(agg []aggEntry) bool {
+	exceeded := (*exitOver != "" && exceedsRate(agg, exitOverBps, aggBitrate)) ||
+		(*exitOverPPS != "" && exceedsRate(agg, exitOverPPSVal, aggPPS))
+
+	agg = topRows(agg, *topN)
+
 	if *jsonOutput {
 		outputJSON(agg)
 	} else {
 		fmt.Print(outputAggPlain(agg))
 	}
 
-	return *exitOver != "" && exceedsBitrate(agg, exitOverBps)
+	return exceeded
 }
 
 // loadAndPatchSpec loads name's BPF CollectionSpec and applies every runtime
@@ -418,11 +559,12 @@ func applyMaxEntries(spec *ebpf.CollectionSpec) {
 }
 
 // aggregateTotalsOnly reports whether this run wants only the grand total.
-// --aggregate-by is deliberately excluded: grouping by cgroup/pid/comm needs
-// the per-flow rows, so it cannot use the BPF-side counter and must fall back
-// to summing pkt_count in userspace.
+// --aggregate-by and the --host/--port/--proto filters are deliberately
+// excluded: grouping and filtering both need the per-flow rows, so they cannot
+// use the BPF-side counter and must fall back to summing pkt_count in
+// userspace.
 func aggregateTotalsOnly() bool {
-	return *aggregate && aggregateKeyFn == nil
+	return *aggregate && aggregateKeyFn == nil && flowFilter == nil
 }
 
 // applyAggregateOnly patches the BPF-side aggregate_only toggle. When set, the

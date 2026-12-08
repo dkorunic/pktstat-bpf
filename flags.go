@@ -26,14 +26,28 @@ const (
 )
 
 var (
-	ifname, xdpMode, useCGroup, aggregateBy, exitOver                          *string
+	ifname, xdpMode, useCGroup, aggregateBy, exitOver, exitOverPPS             *string
+	filterHost, filterPort, filterProto                                        *string
 	jsonOutput, version, help, useXDP, useKProbes, enableTUI, noARP, aggregate *bool
-	timeout, refresh                                                           *time.Duration
-	maxEntries                                                                 *uint
+	timeout, refresh, interval                                                 *time.Duration
+	maxEntries, topN                                                           *uint
 	xdpAttachFlags                                                             link.XDPAttachFlags
 	aggregateKeyFn                                                             func(statEntry) string
-	exitOverBps                                                                float64
+	flowFilter                                                                 func(statEntry) bool
+	exitOverBps, exitOverPPSVal                                                float64
 )
+
+// envVarPrefix namespaces flag environment variables: --max-entries is read
+// from PKTSTAT_MAX_ENTRIES. An explicit command-line flag always wins.
+const envVarPrefix = "PKTSTAT"
+
+// fatalFlagf reports a flag error on stderr and exits 1. Stderr, not stdout: a
+// script capturing --json output must never parse an error message as data.
+func fatalFlagf(format string, args ...any) {
+	_, _ = fmt.Fprintf(os.Stderr, "Error "+format+"\n", args...)
+
+	os.Exit(1)
+}
 
 func parseFlags() {
 	fs := ff.NewFlagSet("pktstat-bpf")
@@ -42,18 +56,22 @@ func parseFlags() {
 	jsonOutput = fs.Bool('j', "json", "if true, output in JSON format")
 	useCGroup = fs.String('c', "cgroup", "", "the path to a CGroup V2 to measure statistics on")
 	useXDP = fs.Bool('x', "xdp", "if true, use XDP instead of TC (this disables egress statistics)")
-	useKProbes = fs.Bool('k', "kprobes", "if true, use KProbes for per-process TCP/UDP statistics")
+	useKProbes = fs.Bool('k', "kprobes", "if true, use KProbes for per-process TCP/UDP/ICMP statistics")
 	enableTUI = fs.Bool('g', "tui", "if true, enable TUI")
 
 	version = fs.BoolLong("version", "display program version")
 
-	ifname = fs.String('i', "iface", findFirstEtherIface(), "interface to read from")
+	ifname = fs.String('i', "iface", findFirstEtherIface(), "interface(s) to read from, comma-separated (TC/XDP)")
 	xdpMode = fs.StringLong("xdp_mode", defaultXDPMode, "XDP attach mode (auto, generic, native or offload; native and offload require NIC driver support)")
 
 	refresh = fs.Duration('r', "refresh", defaultRefresh, "refresh interval in TUI")
-	timeout = fs.Duration('t', "timeout", defaultTimeout, "timeout for packet capture in CLI")
+	timeout = fs.Duration('t', "timeout", defaultTimeout, "timeout for packet capture in CLI (0 = run until interrupted)")
+	interval = fs.DurationLong("interval", 0,
+		"in CLI, print per-interval deltas every DURATION instead of one report at exit (0 = disabled)")
 
-	maxEntries = fs.UintLong("max-entries", 0, "override pkt_count map max_entries (0 = compile-time default)")
+	maxEntries = fs.UintLong("max-entries", 0,
+		"override pkt_count, flow_app_proto and sock_info map max_entries (0 = compile-time default)")
+	topN = fs.UintLong("top", 0, "show only the top N rows (0 = all)")
 	noARP = fs.BoolLong("no-arp", "disable ARP capture in TC/XDP modes (skips parse_arp dispatch)")
 
 	aggregate = fs.Bool('a', "aggregate", "if true, output aggregate totals instead of per-flow rows")
@@ -61,14 +79,20 @@ func parseFlags() {
 		"aggregate grouped by a key (implies --aggregate); one of: "+strings.Join(aggregateKeys(), ", "))
 	exitOver = fs.StringLong("exit-over", "",
 		"exit with status 2 if the aggregate bitrate exceeds this threshold, e.g. 100Mbps (implies --aggregate)")
+	exitOverPPS = fs.StringLong("exit-over-pps", "",
+		"exit with status 2 if the aggregate packet rate exceeds this threshold, e.g. 50k (implies --aggregate)")
+
+	filterHost = fs.StringLong("host", "", "only show flows whose source or destination is in these comma-separated IPs/CIDRs")
+	filterPort = fs.StringLong("port", "", "only show TCP/UDP flows whose source or destination port is in this comma-separated list")
+	filterProto = fs.StringLong("proto", "", "only show flows of these comma-separated protocols, e.g. tcp,udp,icmpv4")
 
 	var err error
 
-	if err = ff.Parse(fs, os.Args[1:]); err != nil {
-		fmt.Printf("%s\n", ffhelp.Flags(fs))
-		fmt.Printf("Error: %v\n", err)
+	err = ff.Parse(fs, os.Args[1:], ff.WithEnvVarPrefix(envVarPrefix))
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "%s\n", ffhelp.Flags(fs))
 
-		os.Exit(1)
+		fatalFlagf("%v", err)
 	}
 
 	if *help {
@@ -96,9 +120,12 @@ func parseFlags() {
 		// Requires HW XDP support.
 		xdpAttachFlags = link.XDPOffloadMode
 	default:
-		fmt.Printf("Error invalid XDP mode: %v, pick from: auto, generic, native or offload\n", *xdpMode)
+		fatalFlagf("invalid XDP mode: %v, pick from: auto, generic, native or offload", *xdpMode)
+	}
 
-		os.Exit(1)
+	flowFilter, err = buildFlowFilter(*filterHost, *filterPort, *filterProto)
+	if err != nil {
+		fatalFlagf("invalid filter: %v", err)
 	}
 
 	// --aggregate-by implies --aggregate; resolving here keeps main() free of
@@ -108,10 +135,7 @@ func parseFlags() {
 
 		var ok bool
 		if aggregateKeyFn, ok = aggKeyFunc(*aggregateBy); !ok {
-			fmt.Printf("Error invalid aggregate key: %v, pick from: %v\n",
-				*aggregateBy, strings.Join(aggregateKeys(), ", "))
-
-			os.Exit(1)
+			fatalFlagf("invalid aggregate key: %v, pick from: %v", *aggregateBy, strings.Join(aggregateKeys(), ", "))
 		}
 	}
 
@@ -121,26 +145,34 @@ func parseFlags() {
 	if *exitOver != "" {
 		*aggregate = true
 
-		var err error
-
 		exitOverBps, err = parseBitrate(*exitOver)
 		if err != nil {
-			fmt.Printf("Error invalid --exit-over threshold %q: %v\n", *exitOver, err)
+			fatalFlagf("invalid --exit-over threshold %q: %v", *exitOver, err)
+		}
+	}
 
-			os.Exit(1)
+	if *exitOverPPS != "" {
+		*aggregate = true
+
+		exitOverPPSVal, err = parsePacketRate(*exitOverPPS)
+		if err != nil {
+			fatalFlagf("invalid --exit-over-pps threshold %q: %v", *exitOverPPS, err)
 		}
 	}
 
 	if *enableTUI {
 		*timeout = 0
 
-		// The TUI's column layout is per-flow; there is no aggregate view yet,
-		// and a threshold check needs a run that actually terminates.
-		if *aggregate {
-			log.Printf("Warning: --aggregate, --aggregate-by and --exit-over are ignored in TUI mode")
-
-			*aggregate = false
-			*exitOver = ""
+		// --aggregate-by picks the TUI's initial grouped view (aggregateKeyFn
+		// stays set for that); the plain total, thresholds and interval
+		// reports need a CLI run that terminates.
+		if (*aggregate && aggregateKeyFn == nil) || *exitOver != "" || *exitOverPPS != "" || *interval > 0 {
+			log.Printf("Warning: --aggregate, --exit-over, --exit-over-pps and --interval are ignored in TUI mode")
 		}
+
+		*aggregate = false
+		*exitOver = ""
+		*exitOverPPS = ""
+		*interval = 0
 	}
 }

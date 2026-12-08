@@ -83,14 +83,14 @@ func startKProbes(hooks []kprobeHook, links []link.Link) []link.Link {
 // Parameters:
 //
 //	objs xdpObjects: Contains the eBPF programs, including the XDP program to be attached.
-//	iface *net.Interface: The network interface to which the XDP program should be attached.
+//	ifaces []*net.Interface: The network interfaces to which the XDP program should be attached.
 //	links []link.Link: A slice of existing link.Link objects to which the newly attached XDP link
 //	                    will be appended.
 //
 // Returns:
 //
 //	[]link.Link: The updated slice of link.Link objects, now including the newly attached XDP link.
-func startXDP(objs xdpObjects, iface *net.Interface, links []link.Link) []link.Link {
+func startXDP(objs xdpObjects, ifaces []*net.Interface, links []link.Link) []link.Link {
 	var l link.Link
 
 	err := features.HaveProgramType(ebpf.XDP)
@@ -103,16 +103,18 @@ func startXDP(objs xdpObjects, iface *net.Interface, links []link.Link) []link.L
 	}
 
 	// XDP is ingress-only; BPF_LINK_CREATE needs v5.9+ (RHEL backports may work).
-	l, err = link.AttachXDP(link.XDPOptions{
-		Program:   objs.XdpCountPackets,
-		Interface: iface.Index,
-		Flags:     xdpAttachFlags,
-	})
-	if err != nil {
-		log.Fatalf("Error attaching %q XDP ingress: %v", *ifname, err)
-	}
+	for _, iface := range ifaces {
+		l, err = link.AttachXDP(link.XDPOptions{
+			Program:   objs.XdpCountPackets,
+			Interface: iface.Index,
+			Flags:     xdpAttachFlags,
+		})
+		if err != nil {
+			log.Fatalf("Error attaching %q XDP ingress: %v", iface.Name, err)
+		}
 
-	links = append(links, l)
+		links = append(links, l)
+	}
 
 	log.Printf("Starting on interface %q using XDP (eXpress Data Path) eBPF mode", *ifname)
 	log.Printf("Due to XDP mode, egress statistics are not available. Upon program exit, interface reset may happen on some cards.")
@@ -130,8 +132,8 @@ func startXDP(objs xdpObjects, iface *net.Interface, links []link.Link) []link.L
 //
 //	objs tcObjects: Contains the eBPF programs, including the TC program to be
 //	                attached.
-//	iface *net.Interface: The network interface to which the TC program should be
-//	                      attached.
+//	ifaces []*net.Interface: The network interfaces to which the TC program should
+//	                         be attached.
 //	links []link.Link: A slice of existing link.Link objects to which the newly
 //	                    attached TC links will be appended.
 //
@@ -139,7 +141,7 @@ func startXDP(objs xdpObjects, iface *net.Interface, links []link.Link) []link.L
 //
 //	[]link.Link: The updated slice of link.Link objects, now including the newly
 //	             attached TC links.
-func startTC(objs tcObjects, iface *net.Interface, links []link.Link) []link.Link {
+func startTC(objs tcObjects, ifaces []*net.Interface, links []link.Link) []link.Link {
 	var l link.Link
 
 	err := features.HaveProgramType(ebpf.SchedACT)
@@ -152,27 +154,23 @@ func startTC(objs tcObjects, iface *net.Interface, links []link.Link) []link.Lin
 	}
 
 	// TCX ingress + egress; requires v6.6+.
-	l, err = link.AttachTCX(link.TCXOptions{
-		Program:   objs.TcCountPackets,
-		Attach:    ebpf.AttachTCXIngress,
-		Interface: iface.Index,
-	})
-	if err != nil {
-		log.Fatalf("Error attaching %q TCX ingress: %v", *ifname, err)
+	for _, iface := range ifaces {
+		for _, dir := range [...]struct {
+			attach ebpf.AttachType
+			name   string
+		}{{ebpf.AttachTCXIngress, "ingress"}, {ebpf.AttachTCXEgress, "egress"}} {
+			l, err = link.AttachTCX(link.TCXOptions{
+				Program:   objs.TcCountPackets,
+				Attach:    dir.attach,
+				Interface: iface.Index,
+			})
+			if err != nil {
+				log.Fatalf("Error attaching %q TCX %s: %v", iface.Name, dir.name, err)
+			}
+
+			links = append(links, l)
+		}
 	}
-
-	links = append(links, l)
-
-	l, err = link.AttachTCX(link.TCXOptions{
-		Program:   objs.TcCountPackets,
-		Attach:    ebpf.AttachTCXEgress,
-		Interface: iface.Index,
-	})
-	if err != nil {
-		log.Fatalf("Error attaching %q TCX egress: %v", *ifname, err)
-	}
-
-	links = append(links, l)
 
 	log.Printf("Starting on interface %q using TC (Traffic Control) eBPF mode", *ifname)
 

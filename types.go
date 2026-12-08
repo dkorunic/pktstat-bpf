@@ -45,4 +45,13 @@ type aggEntry struct {
 	Bytes   uint64  `json:"bytes"`
 	Packets uint64  `json:"packets"`
 	Bitrate float64 `json:"bitrate"`
+	Pps     float64 `json:"pps"`
+}
+
+const bitsPerByte = 8
+
+// setRates derives Bitrate and Pps from the summed counters over dur seconds.
+func (e *aggEntry) setRates(dur float64) {
+	e.Bitrate = bitsPerByte * float64(e.Bytes) / dur
+	e.Pps = float64(e.Packets) / dur
 }

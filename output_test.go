@@ -18,6 +18,7 @@ const (
 	testDstIP     = "10.0.0.2"
 	testComm      = "curl"
 	testThreshold = "100Mbps"
+	testPPS       = "50k"
 )
 
 // mkEntry constructs a minimal statEntry for outputPlain tests.
@@ -695,7 +696,8 @@ func flowsOf(n uint64) *uint64 { return new(n) }
 // sameAgg compares two rows by value, dereferencing Flows so that pointer
 // identity never decides the result.
 func sameAgg(a, b aggEntry) bool {
-	if a.Key != b.Key || a.Bytes != b.Bytes || a.Packets != b.Packets || a.Bitrate != b.Bitrate {
+	if a.Key != b.Key || a.Bytes != b.Bytes || a.Packets != b.Packets || a.Bitrate != b.Bitrate ||
+		a.Pps != b.Pps {
 		return false
 	}
 
@@ -718,13 +720,13 @@ func TestAggregateStatsTotal(t *testing.T) {
 		mkAggEntry(protoTCP, "/a", testComm, 1, 650, 5),
 	}
 
-	got := aggregateStats(in, nil)
+	got := aggregateStats(in, nil, 1)
 
 	if len(got) != 1 {
 		t.Fatalf("grand total must be exactly one row, got %d", len(got))
 	}
 
-	want := aggEntry{Bytes: 1000, Packets: 10, Bitrate: 8000, Flows: flowsOf(3)}
+	want := aggEntry{Bytes: 1000, Packets: 10, Bitrate: 8000, Pps: 10, Flows: flowsOf(3)}
 	if !sameAgg(got[0], want) {
 		t.Errorf("aggregateStats total = %+v, want %+v", got[0], want)
 	}
@@ -739,7 +741,7 @@ func TestAggregateStatsTotal(t *testing.T) {
 func TestAggregateStatsTotalEmptyInput(t *testing.T) {
 	t.Parallel()
 
-	got := aggregateStats(nil, nil)
+	got := aggregateStats(nil, nil, 1)
 
 	if len(got) != 1 {
 		t.Fatalf("empty input must still yield one total row, got %d", len(got))
@@ -750,22 +752,26 @@ func TestAggregateStatsTotalEmptyInput(t *testing.T) {
 	}
 }
 
-// Bitrate is summed rather than recomputed; assert that identity holds so the
-// shortcut in aggregateStats stays honest.
-func TestAggregateStatsBitrateMatchesBytes(t *testing.T) {
+// Rates come from the summed counters over dur, not from the rows' own
+// Bitrate — which is what keeps them right for --interval delta rows.
+func TestAggregateStatsRatesFromCounters(t *testing.T) {
 	t.Parallel()
 
 	const dur = 2.5
 
 	in := make([]statEntry, 0, 3)
 	for _, b := range []uint64{100, 250, 650} {
-		in = append(in, statEntry{Bytes: b, Bitrate: 8 * float64(b) / dur})
+		in = append(in, statEntry{Bytes: b, Packets: 1, Bitrate: 12345}) // stale row rate
 	}
 
-	got := aggregateStats(in, nil)[0]
+	got := aggregateStats(in, nil, dur)[0]
 
 	if want := 8 * float64(got.Bytes) / dur; got.Bitrate != want {
-		t.Errorf("summed bitrate = %v, want %v (8*%d/%v)", got.Bitrate, want, got.Bytes, dur)
+		t.Errorf("bitrate = %v, want %v (8*%d/%v)", got.Bitrate, want, got.Bytes, dur)
+	}
+
+	if want := 3 / dur; got.Pps != want {
+		t.Errorf("pps = %v, want %v", got.Pps, want)
 	}
 }
 
@@ -783,11 +789,11 @@ func TestAggregateStatsGroupByProto(t *testing.T) {
 		mkAggEntry(protoTCP, "/a", testComm, 1, 650, 5),
 	}
 
-	got := aggregateStats(in, keyOf)
+	got := aggregateStats(in, keyOf, 1)
 
 	want := []aggEntry{
-		{Key: protoTCP, Bytes: 750, Packets: 7, Bitrate: 6000, Flows: flowsOf(2)},
-		{Key: protoUDP, Bytes: 250, Packets: 3, Bitrate: 2000, Flows: flowsOf(1)},
+		{Key: protoTCP, Bytes: 750, Packets: 7, Bitrate: 6000, Pps: 7, Flows: flowsOf(2)},
+		{Key: protoUDP, Bytes: 250, Packets: 3, Bitrate: 2000, Pps: 3, Flows: flowsOf(1)},
 	}
 
 	if len(got) != len(want) {
@@ -811,7 +817,7 @@ func TestAggregateStatsGroupByUnknown(t *testing.T) {
 	got := aggregateStats([]statEntry{
 		mkAggEntry(protoTCP, "", testComm, 1, 100, 2),
 		mkAggEntry(protoUDP, "", "dig", 2, 50, 1),
-	}, keyOf)
+	}, keyOf, 1)
 
 	if len(got) != 1 || got[0].Key != aggUnknown {
 		t.Fatalf("empty cgroup rows must group under %q, got %+v", aggUnknown, got)
@@ -836,7 +842,7 @@ func TestAggregateStatsDeterministicTieBreak(t *testing.T) {
 	}
 
 	for range 32 {
-		got := aggregateStats(in, keyOf)
+		got := aggregateStats(in, keyOf, 1)
 
 		if len(got) != 3 {
 			t.Fatalf("got %d groups, want 3", len(got))
@@ -852,14 +858,21 @@ func TestAggKeyFuncAll(t *testing.T) {
 	t.Parallel()
 
 	e := mkAggEntry(protoTCP, "/sys/fs/cgroup/x", testComm, 42, 100, 2)
+	e.SrcPort, e.DstPort = 40000, 443
 
 	want := map[string]string{
-		"cgroup": "/sys/fs/cgroup/x",
-		"comm":   testComm,
-		"proto":  protoTCP,
-		"pid":    "42",
-		"srcip":  testSrcIP,
-		"dstip":  testDstIP,
+		"cgroup":  "/sys/fs/cgroup/x",
+		"comm":    testComm,
+		"proto":   protoTCP,
+		"pid":     "42",
+		"srcip":   testSrcIP,
+		"dstip":   testDstIP,
+		"l7":      "",
+		"srcport": "40000/TCP",
+		"dstport": "443/TCP",
+		"srcnet":  "10.0.0.0/24",
+		"dstnet":  "10.0.0.0/24",
+		"pair":    testSrcIP + " -> " + testDstIP,
 	}
 
 	// aggregateKeys is the source of truth for the flag help text; every
@@ -885,9 +898,9 @@ func TestAggKeyFuncAll(t *testing.T) {
 func TestOutputAggPlainTotal(t *testing.T) {
 	t.Parallel()
 
-	out := outputAggPlain([]aggEntry{{Bytes: 1000, Packets: 10, Bitrate: 8000, Flows: flowsOf(3)}})
+	out := outputAggPlain([]aggEntry{{Bytes: 1000, Packets: 10, Bitrate: 8000, Pps: 10, Flows: flowsOf(3)}})
 
-	if want := "bitrate: 8.00 Kbps, packets: 10, bytes: 1000, flows: 3\n"; out != want {
+	if want := "bitrate: 8.00 Kbps, pps: 10.00, packets: 10, bytes: 1000, flows: 3\n"; out != want {
 		t.Errorf("outputAggPlain = %q, want %q", out, want)
 	}
 
@@ -900,12 +913,12 @@ func TestOutputAggPlainGrouped(t *testing.T) {
 	t.Parallel()
 
 	out := outputAggPlain([]aggEntry{
-		{Key: protoTCP, Bytes: 750, Packets: 7, Bitrate: 6000, Flows: flowsOf(2)},
-		{Key: protoUDP, Bytes: 250, Packets: 3, Bitrate: 2000, Flows: flowsOf(1)},
+		{Key: protoTCP, Bytes: 750, Packets: 7, Bitrate: 6000, Pps: 7, Flows: flowsOf(2)},
+		{Key: protoUDP, Bytes: 250, Packets: 3, Bitrate: 2000, Pps: 3, Flows: flowsOf(1)},
 	})
 
-	want := "key: TCP, bitrate: 6.00 Kbps, packets: 7, bytes: 750, flows: 2\n" +
-		"key: UDP, bitrate: 2.00 Kbps, packets: 3, bytes: 250, flows: 1\n"
+	want := "key: TCP, bitrate: 6.00 Kbps, pps: 7.00, packets: 7, bytes: 750, flows: 2\n" +
+		"key: UDP, bitrate: 2.00 Kbps, pps: 3.00, packets: 3, bytes: 250, flows: 1\n"
 
 	if out != want {
 		t.Errorf("outputAggPlain =\n%q\nwant\n%q", out, want)
@@ -939,9 +952,9 @@ func marshalAggRow(t *testing.T, e aggEntry) map[string]any {
 func TestAggEntryJSONShape(t *testing.T) {
 	t.Parallel()
 
-	total := marshalAggRow(t, aggEntry{Bytes: 1000, Packets: 10, Bitrate: 8000, Flows: flowsOf(3)})
+	total := marshalAggRow(t, aggEntry{Bytes: 1000, Packets: 10, Bitrate: 8000, Pps: 10, Flows: flowsOf(3)})
 
-	for k, want := range map[string]float64{"bytes": 1000, "packets": 10, "bitrate": 8000, "flows": 3} {
+	for k, want := range map[string]float64{"bytes": 1000, "packets": 10, "bitrate": 8000, "pps": 10, "flows": 3} {
 		if got, ok := total[k]; !ok || got != want {
 			t.Errorf("total JSON %q = %v (present %v), want %v", k, got, ok, want)
 		}
@@ -968,9 +981,9 @@ func TestAggEntryJSONShape(t *testing.T) {
 func TestOutputAggPlainTotalsOnlyOmitsFlows(t *testing.T) {
 	t.Parallel()
 
-	out := outputAggPlain([]aggEntry{{Bytes: 1000, Packets: 10, Bitrate: 8000, Flows: nil}})
+	out := outputAggPlain([]aggEntry{{Bytes: 1000, Packets: 10, Bitrate: 8000, Pps: 10, Flows: nil}})
 
-	if want := "bitrate: 8.00 Kbps, packets: 10, bytes: 1000\n"; out != want {
+	if want := "bitrate: 8.00 Kbps, pps: 10.00, packets: 10, bytes: 1000\n"; out != want {
 		t.Errorf("outputAggPlain = %q, want %q", out, want)
 	}
 
@@ -1104,7 +1117,7 @@ func TestParseBitrateRoundTripsFormat(t *testing.T) {
 	}
 }
 
-func TestExceedsBitrate(t *testing.T) {
+func TestExceedsRate(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -1138,46 +1151,247 @@ func TestExceedsBitrate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := exceedsBitrate(tt.agg, tt.limit); got != tt.want {
-				t.Errorf("exceedsBitrate(%v, %v) = %v, want %v", tt.agg, tt.limit, got, tt.want)
+			if got := exceedsRate(tt.agg, tt.limit, aggBitrate); got != tt.want {
+				t.Errorf("exceedsRate(%v, %v) = %v, want %v", tt.agg, tt.limit, got, tt.want)
 			}
 		})
 	}
 }
 
-// emitAggregate is where the threshold wiring lives, so cover the guard that
-// keeps it inert when --exit-over was never passed.
+// emitAggregate is where the threshold wiring lives, so cover the guards that
+// keep each threshold inert when its flag was never passed, and check that
+// --top trimming the display never hides a row that is over the line.
 //
 // Not parallel: it mutates package-level flag globals.
 func TestEmitAggregateThreshold(t *testing.T) { //nolint:paralleltest // mutates package-level flag globals
 	origExitOver, origBps, origJSON := exitOver, exitOverBps, jsonOutput
+	origPPS, origPPSVal, origTop := exitOverPPS, exitOverPPSVal, topN
 
 	t.Cleanup(func() {
 		exitOver, exitOverBps, jsonOutput = origExitOver, origBps, origJSON
+		exitOverPPS, exitOverPPSVal, topN = origPPS, origPPSVal, origTop
 	})
+
+	busy := aggEntry{Key: "busy", Bitrate: 50_000_000, Pps: 10, Bytes: 2, Packets: 2}
+	hot := aggEntry{Key: "hot", Bitrate: 150_000_000, Pps: 90_000, Bytes: 1, Packets: 1}
 
 	tests := []struct {
 		name     string
 		exitOver string
+		exitPPS  string
+		agg      []aggEntry
 		limitBps float64
-		bitrate  float64
+		limitPPS float64
+		top      uint
 		want     bool
 	}{
-		{name: "flag unset stays inert even at huge bitrate", exitOver: "", limitBps: 0, bitrate: 1e12, want: false},
-		{name: "under threshold", exitOver: testThreshold, limitBps: 100_000_000, bitrate: 50_000_000, want: false},
-		{name: "over threshold", exitOver: testThreshold, limitBps: 100_000_000, bitrate: 150_000_000, want: true},
+		{name: "flags unset stay inert even at huge rates", agg: []aggEntry{hot}, want: false},
+		{name: "under bitrate", exitOver: testThreshold, limitBps: 100_000_000, agg: []aggEntry{busy}, want: false},
+		{name: "over bitrate", exitOver: testThreshold, limitBps: 100_000_000, agg: []aggEntry{hot}, want: true},
+		{name: "under pps", exitPPS: testPPS, limitPPS: 50_000, agg: []aggEntry{busy}, want: false},
+		{name: "over pps", exitPPS: testPPS, limitPPS: 50_000, agg: []aggEntry{hot}, want: true},
+		{
+			name: "pps checked even when bitrate is under", exitOver: testThreshold, limitBps: 1e12,
+			exitPPS: testPPS, limitPPS: 50_000, agg: []aggEntry{hot}, want: true,
+		},
+		{
+			name: "row cut by --top still trips", exitOver: testThreshold, limitBps: 100_000_000,
+			agg: []aggEntry{busy, hot}, top: 1, want: true,
+		},
 	}
 
 	//nolint:paralleltest // subtests share mutated package-level flag globals
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			eo, jo := tt.exitOver, false
+			eo, ep, jo, top := tt.exitOver, tt.exitPPS, false, tt.top
 			exitOver, exitOverBps, jsonOutput = &eo, tt.limitBps, &jo
+			exitOverPPS, exitOverPPSVal, topN = &ep, tt.limitPPS, &top
 
-			got := emitAggregate([]aggEntry{{Bitrate: tt.bitrate, Bytes: 1, Packets: 1}})
-			if got != tt.want {
+			if got := emitAggregate(tt.agg); got != tt.want {
 				t.Errorf("emitAggregate threshold = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestParsePacketRate(t *testing.T) {
+	t.Parallel()
+
+	for in, want := range map[string]float64{
+		"50000": 50_000, testPPS: 50_000, "1.5M": 1_500_000, "50kpps": 50_000, "2 Mpps": 2_000_000,
+	} {
+		got, err := parsePacketRate(in)
+		if err != nil || got != want {
+			t.Errorf("parsePacketRate(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+
+	// A bitrate pasted into the pps flag must not be read as 100 Mpps.
+	for _, in := range []string{"100Mbps", "1kbps", "", "pps", "-5k"} {
+		if got, err := parsePacketRate(in); err == nil {
+			t.Errorf("parsePacketRate(%q) = %v, want an error", in, got)
+		}
+	}
+}
+
+func TestBuildFlowFilter(t *testing.T) {
+	t.Parallel()
+
+	tcp := statEntry{
+		SrcIP: netip.MustParseAddr(testSrcIP), DstIP: netip.MustParseAddr("192.168.1.5"),
+		Proto: protoTCP, SrcPort: 40000, DstPort: 443,
+	}
+	// ICMP packs type/code into the port fields; port 8 must not match type 8.
+	icmp := statEntry{
+		SrcIP: netip.MustParseAddr(testSrcIP), DstIP: netip.MustParseAddr("2001:db8::1"),
+		Proto: protoICMPv4, SrcPort: 8, DstPort: 0,
+	}
+
+	tests := []struct {
+		name, hosts, ports, protos string
+		wantTCP, wantICMP          bool
+	}{
+		{name: "host matches src", hosts: "10.0.0.0/8", wantTCP: true, wantICMP: true},
+		{name: "host matches dst", hosts: "192.168.1.5", wantTCP: true, wantICMP: false},
+		{name: "sloppy prefix is masked", hosts: "192.168.1.77/24", wantTCP: true, wantICMP: false},
+		{name: "v6 host", hosts: "2001:db8::/32", wantTCP: false, wantICMP: true},
+		{name: "host list is OR", hosts: "172.16.0.0/12, 2001:db8::/32", wantTCP: false, wantICMP: true},
+		{name: "port matches dst", ports: "443", wantTCP: true, wantICMP: false},
+		{name: "port ignores icmp type", ports: "8", wantTCP: false, wantICMP: false},
+		{name: "proto case-insensitive", protos: "tcp", wantTCP: true, wantICMP: false},
+		{name: "flags AND together", hosts: "10.0.0.0/8", protos: "icmpv4", wantTCP: false, wantICMP: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			keep, err := buildFlowFilter(tt.hosts, tt.ports, tt.protos)
+			if err != nil || keep == nil {
+				t.Fatalf("buildFlowFilter: keep=%v err=%v", keep != nil, err)
+			}
+
+			if got := keep(tcp); got != tt.wantTCP {
+				t.Errorf("tcp row kept = %v, want %v", got, tt.wantTCP)
+			}
+
+			if got := keep(icmp); got != tt.wantICMP {
+				t.Errorf("icmp row kept = %v, want %v", got, tt.wantICMP)
+			}
+		})
+	}
+
+	if keep, err := buildFlowFilter(" ", "", ","); keep != nil || err != nil {
+		t.Errorf("empty filters must yield a nil predicate, got keep=%v err=%v", keep != nil, err)
+	}
+
+	for _, bad := range [][3]string{{"10.0.0.300", "", ""}, {"10.0.0.0/33", "", ""}, {"", "70000", ""}, {"", "http", ""}} {
+		if _, err := buildFlowFilter(bad[0], bad[1], bad[2]); err == nil {
+			t.Errorf("buildFlowFilter(%q) accepted invalid input", bad)
+		}
+	}
+}
+
+func TestUnattributedShare(t *testing.T) {
+	t.Parallel()
+
+	rows := []statEntry{{Bytes: 300}, {Bytes: 600}}
+
+	for _, tt := range []struct {
+		total uint64
+		want  float64
+	}{
+		{total: 0, want: 0},     // nothing counted yet
+		{total: 900, want: 0},   // fully attributed
+		{total: 850, want: 0},   // flows read after the total grew: never negative
+		{total: 1000, want: .1}, // 100 bytes evicted
+	} {
+		if got := unattributedShare(tt.total, rows); got != tt.want {
+			t.Errorf("unattributedShare(%d) = %v, want %v", tt.total, got, tt.want)
+		}
+	}
+}
+
+func TestTopRows(t *testing.T) {
+	t.Parallel()
+
+	rows := []int{1, 2, 3}
+
+	if got := topRows(rows, 0); len(got) != 3 {
+		t.Errorf("top 0 must keep all rows, got %v", got)
+	}
+
+	if got := topRows(rows, 2); len(got) != 2 || got[1] != 2 {
+		t.Errorf("top 2 = %v, want [1 2]", got)
+	}
+
+	if got := topRows(rows, 10); len(got) != 3 {
+		t.Errorf("top 10 of 3 = %v, want all", got)
+	}
+}
+
+func TestFlowDeltas(t *testing.T) {
+	t.Parallel()
+
+	mk := func(port uint16, bytes, packets uint64) statEntry {
+		return statEntry{Proto: protoTCP, SrcPort: port, Bytes: bytes, Packets: packets}
+	}
+
+	prev := make(map[flowID]flowCounters)
+
+	// First interval: everything is new.
+	got := flowDeltas([]statEntry{mk(1, 100, 1), mk(2, 50, 1)}, &prev, 1, false)
+	if len(got) != 2 || got[0].Bytes != 100 || got[0].Bitrate != 800 {
+		t.Fatalf("first interval = %+v", got)
+	}
+
+	// Second interval: flow 1 grew, flow 2 was idle (dropped), flow 3 is new.
+	got = flowDeltas([]statEntry{mk(1, 250, 3), mk(2, 50, 1), mk(3, 10, 1)}, &prev, 2, false)
+	if len(got) != 2 {
+		t.Fatalf("idle flow must be dropped, got %+v", got)
+	}
+
+	if got[0].Bytes != 150 || got[0].Packets != 2 || got[0].Bitrate != 600 {
+		t.Errorf("grown flow delta = %+v, want 150 bytes, 2 packets, 600 bps", got[0])
+	}
+
+	if got[1].SrcPort != 3 || got[1].Bytes != 10 {
+		t.Errorf("new flow = %+v, want its full counters", got[1])
+	}
+
+	// Third interval: flow 1 was evicted and re-created with a lower counter;
+	// its whole value is new traffic, not a negative (wrapped) delta.
+	got = flowDeltas([]statEntry{mk(1, 40, 1), mk(3, 10, 1)}, &prev, 1, false)
+	if len(got) != 1 || got[0].Bytes != 40 {
+		t.Errorf("re-created flow = %+v, want 40 bytes", got)
+	}
+
+	if _, ok := prev[flowID{Proto: protoTCP, SrcPort: 2}]; ok {
+		t.Error("vanished flows must stop being tracked")
+	}
+
+	// An aborted (partial) read misses flow 3; it must stay tracked, or its
+	// full counter would be replayed as new traffic next interval.
+	flowDeltas([]statEntry{mk(1, 40, 1)}, &prev, 1, true)
+
+	got = flowDeltas([]statEntry{mk(1, 40, 1), mk(3, 15, 2)}, &prev, 1, false)
+	if len(got) != 1 || got[0].SrcPort != 3 || got[0].Bytes != 5 {
+		t.Errorf("flow missed by a partial read = %+v, want a 5-byte delta", got)
+	}
+}
+
+func TestAggKeysPortsAndNets(t *testing.T) {
+	t.Parallel()
+
+	if got := portKey(protoICMPv4, 8); got != "" {
+		t.Errorf("ICMP has no ports, portKey = %q", got)
+	}
+
+	if got := netKey(netip.MustParseAddr("2001:db8:1:2:3::4")); got != "2001:db8:1:2::/64" {
+		t.Errorf("v6 netKey = %q", got)
+	}
+
+	if got := netKey(netip.Addr{}); got != "" {
+		t.Errorf("zero addr netKey = %q, want empty (unknown)", got)
 	}
 }

@@ -122,13 +122,15 @@ func readTotals(m *ebpf.Map, start time.Time) (aggEntry, error) {
 
 	sum := sumPerCPUValue(vals)
 
-	return aggEntry{
+	total := aggEntry{
 		Key:     "",  // grand total: no grouping key
 		Flows:   nil, // unknown: per-flow rows were never materialised
 		Bytes:   sum.Bytes,
 		Packets: sum.Packets,
-		Bitrate: 8 * float64(sum.Bytes) / runDuration(start),
-	}, nil
+	}
+	total.setRates(runDuration(start))
+
+	return total, nil
 }
 
 // sumPerCPUValue collapses a per-CPU statvalue vector into a single

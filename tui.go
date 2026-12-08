@@ -8,7 +8,9 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,41 +21,47 @@ import (
 )
 
 const (
-	naviText = `[white]↑/k[-] up • [white]↓/j[-] down • [white]q/x[-] exit • [white]r[-] redraw & jump on top • [white]0[-] sort by bitrate • [white]1[-] sort by packets • [white]2[-] sort by bytes • [white]3[-] sort by source IP • [white]4[-] sort by dest IP`
+	naviText = `[white]↑/k[-] up • [white]↓/j[-] down • [white]q/x[-] exit • [white]r[-] redraw & jump on top • [white]0[-] sort by bitrate • [white]1[-] sort by packets • [white]2[-] sort by bytes • [white]3[-] sort by source IP • [white]4[-] sort by dest IP • [white]5[-] sort by proto • [white]6[-] sort by l7 • [white]p[-] pause • [white]a[-] cycle grouping • [white]/[-] filter (Enter apply, Esc clear)`
 )
 
-// drawTUI displays a TUI (text-based user interface) with a table displaying
-// packet statistics. The TUI is updated in real time with the latest packet
-// statistics. The table has the following columns:
-//
-//   - Bitrate (in Mbps)
-//   - Number of packets
-//   - Number of bytes
-//   - Protocol (TCP, UDP, ICMP, or Other)
-//   - Source IP
-//   - Destination IP
-//   - Type (ICMP echo request, ICMP echo reply, TCP SYN, TCP FIN, UDP, or Other)
-//   - Code (ICMP code, or 0 for non-ICMP packets)
-//   - PID (process ID)
-//   - Comm (process name)
-//   - CGroup (cgroup name)
-//
-// The TUI is interactive: pressing 'q' or 'x' will exit the program,
-// pressing 'r' will redraw the TUI, and pressing any other key will
-// do nothing.
-// sortFuncs maps the atomic sort index to the corresponding sort function.
+// sortFuncs maps the atomic sort index to the corresponding sort function;
+// the digit key that selects each is its index.
 var sortFuncs = [...]func([]statEntry){
-	bitrateSort, // 0
-	packetSort,  // 1
-	bytesSort,   // 2
-	srcIPSort,   // 3
-	dstIPSort,   // 4
+	bitrateSort,  // 0
+	packetSort,   // 1
+	bytesSort,    // 2
+	srcIPSort,    // 3
+	dstIPSort,    // 4
+	protoSort,    // 5
+	appProtoSort, // 6
 }
 
-func drawTUI(pktCount *ebpf.Map, l7 *ebpf.Map, startTime time.Time) {
+// aggHeaders are the column titles of the grouped view; it reuses the
+// per-flow table's leading cells and blanks the rest.
+var aggHeaders = [...]string{"key", "bitrate", "pps", "packets", "bytes", "flows"}
+
+// tuiState is the view state shared between the input handler (tview
+// goroutine) and the table updater goroutine.
+type tuiState struct {
+	textFilter atomic.Pointer[string] // lowercased substring; "" = none
+	sortIdx    atomic.Int32
+	aggIdx     atomic.Int32 // index into aggregateKeys(); -1 = per-flow view
+	paused     atomic.Bool
+}
+
+// drawTUI displays an interactive table of per-flow (or, after 'a', grouped)
+// packet statistics, refreshed every --refresh. Keys are listed in naviText.
+func drawTUI(pktCount, l7, totalCount *ebpf.Map, startTime time.Time) {
 	app := tview.NewApplication()
 
-	var tableSortIdx atomic.Int32 // 0 = bitrateSort (default)
+	st := &tuiState{}
+	st.textFilter.Store(new(""))
+	st.aggIdx.Store(-1)
+
+	aggKeys := aggregateKeys()
+	if *aggregateBy != "" {
+		st.aggIdx.Store(int32(slices.Index(aggKeys, *aggregateBy))) //nolint:gosec // tiny fixed table
+	}
 
 	statsTable := tview.NewTable().
 		SetBorders(true).
@@ -65,28 +73,77 @@ func drawTUI(pktCount *ebpf.Map, l7 *ebpf.Map, startTime time.Time) {
 		SetTitleAlign(tview.AlignLeft).
 		SetBorder(true)
 
+	filterInput := tview.NewInputField().
+		SetLabel("filter: ").
+		SetFieldWidth(0)
+
+	infoView := tview.NewTextView().
+		SetTextColor(tcell.ColorYellow)
+
+	var modeText string
+
+	switch {
+	case *useCGroup != "":
+		modeText = "CGroup eBPF mode w/ partial PID and comm tracking"
+	case *useKProbes:
+		modeText = "KProbes eBPF mode w/ PID and comm tracking"
+	case *useXDP:
+		modeText = fmt.Sprintf("XDP (eXpress Data Path) eBPF mode %v on interface %v, only ingress stats",
+			*xdpMode, *ifname)
+	default:
+		modeText = fmt.Sprintf("TC (Traffic Control) eBPF mode on interface %v", *ifname)
+	}
+
+	// Only touched on the tview goroutine: by input handlers and draw closures.
+	var lastLoss float64
+
+	updateInfo := func(loss float64) {
+		lastLoss = loss
+
+		status := "view: flows"
+		if i := st.aggIdx.Load(); i >= 0 {
+			status = "view: grouped by " + aggKeys[i]
+		}
+
+		if f := *st.textFilter.Load(); f != "" {
+			status += " • filter: " + f
+		}
+
+		if st.paused.Load() {
+			status += " • PAUSED"
+		}
+
+		if loss > lossWarnShare {
+			status += fmt.Sprintf(" • %.1f%% of bytes unattributed (LRU eviction, raise --max-entries)", 100*loss)
+		}
+
+		infoView.SetText(modeText + "\n" + status)
+	}
+	updateInfo(0)
+
 	statsTable.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
-		switch event.Rune() {
-		case '0':
-			tableSortIdx.Store(0)
+		switch r := event.Rune(); r {
+		case '0', '1', '2', '3', '4', '5', '6':
+			st.sortIdx.Store(r - '0')
 
 			statsTable.Select(0, 0)
-		case '1':
-			tableSortIdx.Store(1)
+		case 'p', 'P':
+			st.paused.Store(!st.paused.Load())
+			updateInfo(lastLoss)
+		case 'a', 'A':
+			// Cycle per-flow → each grouping key → back to per-flow.
+			next := st.aggIdx.Load() + 1
+			if int(next) >= len(aggKeys) {
+				next = -1
+			}
 
+			st.aggIdx.Store(next)
 			statsTable.Select(0, 0)
-		case '2':
-			tableSortIdx.Store(2)
+			updateInfo(lastLoss)
+		case '/':
+			app.SetFocus(filterInput)
 
-			statsTable.Select(0, 0)
-		case '3':
-			tableSortIdx.Store(3)
-
-			statsTable.Select(0, 0)
-		case '4':
-			tableSortIdx.Store(4)
-
-			statsTable.Select(0, 0)
+			return nil
 		case 'q', 'x', 'Q', 'X':
 			app.Stop()
 		case 'r', 'R':
@@ -97,20 +154,17 @@ func drawTUI(pktCount *ebpf.Map, l7 *ebpf.Map, startTime time.Time) {
 		return event
 	})
 
-	infoView := tview.NewTextView().
-		SetTextColor(tcell.ColorYellow)
+	filterInput.SetDoneFunc(func(key tcell.Key) {
+		if key == tcell.KeyEscape {
+			filterInput.SetText("")
+		}
 
-	switch {
-	case *useCGroup != "":
-		infoView.SetText("CGroup eBPF mode w/ partial PID and comm tracking")
-	case *useKProbes:
-		infoView.SetText("KProbes eBPF mode w/ PID and comm tracking")
-	case *useXDP:
-		infoView.SetText(fmt.Sprintf("XDP (eXpress Data Path) eBPF mode %v on interface %v, only ingress stats",
-			*xdpMode, *ifname))
-	default:
-		infoView.SetText(fmt.Sprintf("TC (Traffic Control) eBPF mode on interface %v", *ifname))
-	}
+		f := strings.ToLower(strings.TrimSpace(filterInput.GetText()))
+		st.textFilter.Store(&f)
+		statsTable.Select(0, 0)
+		updateInfo(lastLoss)
+		app.SetFocus(statsTable)
+	})
 
 	naviView := tview.NewTextView().
 		SetTextColor(tcell.ColorDimGray).
@@ -119,21 +173,38 @@ func drawTUI(pktCount *ebpf.Map, l7 *ebpf.Map, startTime time.Time) {
 		SetDynamicColors(true)
 	naviView.SetText(naviText)
 
-	grid := tview.NewGrid().SetRows(2, 0, 3).
+	grid := tview.NewGrid().SetRows(2, 0, 1, 3).
 		AddItem(infoView, 0, 0, 1, 1, 0, 0, false).
 		AddItem(statsTable, 1, 0, 1, 1, 0, 0, true).
-		AddItem(naviView, 2, 0, 1, 1, 0, 0, false)
+		AddItem(filterInput, 2, 0, 1, 1, 0, 0, false).
+		AddItem(naviView, 3, 0, 1, 1, 0, 0, false)
 
 	// Closed when app.Run() returns so the updater goroutine can exit.
 	done := make(chan struct{})
 
-	go updateStatsTable(app, statsTable, &tableSortIdx, pktCount, l7, startTime, done)
+	go updateStatsTable(app, statsTable, st, updateInfo, pktCount, l7, totalCount, startTime, done)
 
 	_ = app.SetRoot(grid, true).
 		SetFocus(statsTable).
 		Run()
 
 	close(done)
+}
+
+// rowMatchesText reports whether any displayed field of e contains needle
+// (already lowercased). Allocates per row, which is fine at TUI refresh rates.
+func rowMatchesText(e statEntry, needle string) bool {
+	for _, f := range [...]string{
+		e.SrcIP.String(), e.DstIP.String(), e.Proto, e.AppProto, e.Comm, e.CGroup,
+		strconv.FormatUint(uint64(e.SrcPort), 10), strconv.FormatUint(uint64(e.DstPort), 10),
+		strconv.FormatInt(int64(e.Pid), 10),
+	} {
+		if strings.Contains(strings.ToLower(f), needle) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // updateStatsTable starts a loop that reads the BPF map and pushes table
@@ -154,8 +225,9 @@ func drawTUI(pktCount *ebpf.Map, l7 *ebpf.Map, startTime time.Time) {
 //
 // Columns: bitrate, packets, bytes, proto, src, dst, type/spi/inner/opcode,
 // code/flags/version, plus pid/comm/cgroup when --kprobes or --cgroup is set.
-func updateStatsTable(app *tview.Application, table *tview.Table, tableSortIdx *atomic.Int32,
-	pktCount *ebpf.Map, l7 *ebpf.Map, startTime time.Time, done <-chan struct{},
+// The grouped view reuses the leading cells for aggHeaders and blanks the rest.
+func updateStatsTable(app *tview.Application, table *tview.Table, st *tuiState, updateInfo func(float64),
+	pktCount, l7, totalCount *ebpf.Map, startTime time.Time, done <-chan struct{},
 ) {
 	ticker := time.NewTicker(*refresh)
 	defer ticker.Stop()
@@ -183,6 +255,7 @@ func updateStatsTable(app *tview.Application, table *tview.Table, tableSortIdx *
 
 	// Hoisted: flags are immutable after startup.
 	showProcInfo := *useKProbes || *useCGroup != ""
+	aggKeys := aggregateKeys()
 
 	// 2-slot rotation; slotMu[i] is held from processMap-write until draw-done.
 	var statsBufs [2][]statEntry
@@ -199,12 +272,43 @@ func updateStatsTable(app *tview.Application, table *tview.Table, tableSortIdx *
 	numCols := len(headers)
 
 	for {
+		if st.paused.Load() {
+			select {
+			case <-ticker.C:
+				continue
+			case <-done:
+				return
+			}
+		}
+
 		// Block until previous draw finishes; drops ticks rather than tearing snapshot.
 		slotMu[bufIdx].Lock()
 
-		// Read off the tview goroutine so it isn't blocked on the syscall.
-		snapshot, _ := processMap(pktCount, l7, startTime, sortFuncs[tableSortIdx.Load()], statsBufs[bufIdx])
+		// Read off the tview goroutine so it isn't blocked on the syscall. The
+		// total goes first so ongoing traffic cannot fake an eviction loss.
+		total, totalErr := readTotals(totalCount, startTime)
+		snapshot, _ := processMap(pktCount, l7, startTime, sortFuncs[st.sortIdx.Load()], statsBufs[bufIdx])
+
+		var loss float64
+		if totalErr == nil {
+			loss = unattributedShare(total.Bytes, snapshot)
+		}
+
+		snapshot = filterRows(snapshot, flowFilter)
+		if needle := *st.textFilter.Load(); needle != "" {
+			snapshot = filterRows(snapshot, func(e statEntry) bool { return rowMatchesText(e, needle) })
+		}
+
 		statsBufs[bufIdx] = snapshot
+
+		var aggRows []aggEntry
+
+		if i := st.aggIdx.Load(); i >= 0 {
+			keyOf, _ := aggKeyFunc(aggKeys[i])
+			aggRows = topRows(aggregateStats(snapshot, keyOf, runDuration(startTime)), *topN)
+		}
+
+		shown := topRows(snapshot, *topN)
 
 		thisBuf := bufIdx
 		bufIdx ^= 1
@@ -219,12 +323,14 @@ func updateStatsTable(app *tview.Application, table *tview.Table, tableSortIdx *
 
 		app.QueueUpdateDraw(func() {
 			defer slotMu[thisBuf].Unlock()
-			// Build header cells once.
+
+			updateInfo(loss)
+
+			// Build header cells once; their text follows the current view.
 			if headerCells == nil {
 				headerCells = make([]*tview.TableCell, numCols)
-				for i, v := range headers {
+				for i := range headers {
 					headerCells[i] = &tview.TableCell{
-						Text:            v,
 						NotSelectable:   true,
 						Align:           tview.AlignLeft,
 						Color:           tcell.ColorLightYellow,
@@ -235,10 +341,26 @@ func updateStatsTable(app *tview.Application, table *tview.Table, tableSortIdx *
 				}
 			}
 
+			for i := range headerCells {
+				switch {
+				case aggRows == nil:
+					headerCells[i].Text = headers[i]
+				case i < len(aggHeaders):
+					headerCells[i].Text = aggHeaders[i]
+				default:
+					headerCells[i].Text = ""
+				}
+			}
+
+			n := len(shown)
+			if aggRows != nil {
+				n = len(aggRows)
+			}
+
 			// Reused per row to avoid per-tick string allocations.
 			var addrBuf []byte
 
-			for i, v := range snapshot {
+			for i := range n {
 				switch {
 				case i >= len(bodyCells):
 					row := make([]*tview.TableCell, numCols)
@@ -256,90 +378,19 @@ func updateStatsTable(app *tview.Application, table *tview.Table, tableSortIdx *
 					}
 				}
 
-				row := bodyCells[i]
-
-				row[0].Text = formatBitrate(v.Bitrate)
-				row[1].Text = strconv.FormatUint(v.Packets, 10)
-				row[2].Text = strconv.FormatUint(v.Bytes, 10)
-				row[3].Text = v.Proto
-				row[4].Text = v.AppProto
-
-				switch v.Proto {
-				case protoICMPv4, protoICMPv6:
-					addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-					row[5].Text = string(addrBuf)
-					addrBuf = v.DstIP.AppendTo(addrBuf[:0])
-					row[6].Text = string(addrBuf)
-					row[7].Text = strconv.Itoa(int(v.SrcPort))
-					row[8].Text = strconv.Itoa(int(v.DstPort))
-				case protoESP, protoAH:
-					addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-					row[5].Text = string(addrBuf)
-					addrBuf = v.DstIP.AppendTo(addrBuf[:0])
-					row[6].Text = string(addrBuf)
-					spi := uint32(v.SrcPort)<<16 | uint32(v.DstPort)
-					addrBuf = append(addrBuf[:0], '0', 'x')
-					addrBuf = strconv.AppendUint(addrBuf, uint64(spi), 16)
-					row[7].Text = string(addrBuf)
-					row[8].Text = ""
-				case protoGRE:
-					addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-					row[5].Text = string(addrBuf)
-					addrBuf = v.DstIP.AppendTo(addrBuf[:0])
-					row[6].Text = string(addrBuf)
-					row[7].Text = greInnerName(v.SrcPort)
-					addrBuf = append(addrBuf[:0], '0', 'x')
-					addrBuf = appendHex16(addrBuf, v.DstPort)
-					row[8].Text = string(addrBuf)
-				case protoOSPF:
-					addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-					row[5].Text = string(addrBuf)
-					addrBuf = v.DstIP.AppendTo(addrBuf[:0])
-					row[6].Text = string(addrBuf)
-					row[7].Text = ospfTypeName(v.SrcPort)
-					addrBuf = append(addrBuf[:0], 'v')
-					addrBuf = strconv.AppendUint(addrBuf, uint64(v.DstPort), 10)
-					row[8].Text = string(addrBuf)
-				case protoARP:
-					addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-					row[5].Text = string(addrBuf)
-					addrBuf = v.DstIP.AppendTo(addrBuf[:0])
-					row[6].Text = string(addrBuf)
-					row[7].Text = arpOpName(v.SrcPort)
-					row[8].Text = ""
-				default:
-					addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-					addrBuf = append(addrBuf, ':')
-					addrBuf = strconv.AppendUint(addrBuf, uint64(v.SrcPort), 10)
-					row[5].Text = string(addrBuf)
-
-					addrBuf = v.DstIP.AppendTo(addrBuf[:0])
-					addrBuf = append(addrBuf, ':')
-					addrBuf = strconv.AppendUint(addrBuf, uint64(v.DstPort), 10)
-					row[6].Text = string(addrBuf)
-
-					row[7].Text = ""
-					row[8].Text = ""
-				}
-
-				if showProcInfo {
-					pidStr := ""
-					if v.Pid > 0 {
-						pidStr = strconv.FormatInt(int64(v.Pid), 10)
-					}
-
-					row[9].Text = pidStr
-					row[10].Text = v.Comm
-					row[11].Text = v.CGroup
+				if aggRows != nil {
+					fillAggRow(bodyCells[i], aggRows[i])
+				} else {
+					addrBuf = fillFlowRow(bodyCells[i], shown[i], showProcInfo, addrBuf)
 				}
 			}
 
 			// Detach surplus rows; cells stay pooled for later re-attach.
-			for r := prevBodyRows; r > len(snapshot); r-- {
+			for r := prevBodyRows; r > n; r-- {
 				table.RemoveRow(r)
 			}
 
-			prevBodyRows = len(snapshot)
+			prevBodyRows = n
 		})
 
 		select {
@@ -348,4 +399,103 @@ func updateStatsTable(app *tview.Application, table *tview.Table, tableSortIdx *
 			return
 		}
 	}
+}
+
+// fillAggRow renders one grouped row into the leading cells and blanks the rest.
+func fillAggRow(row []*tview.TableCell, a aggEntry) {
+	row[0].Text = a.Key
+	row[1].Text = formatBitrate(a.Bitrate)
+	row[2].Text = strconv.FormatFloat(a.Pps, 'f', 2, 64)
+	row[3].Text = strconv.FormatUint(a.Packets, 10)
+	row[4].Text = strconv.FormatUint(a.Bytes, 10)
+	row[5].Text = ""
+
+	if a.Flows != nil {
+		row[5].Text = strconv.FormatUint(*a.Flows, 10)
+	}
+
+	for _, c := range row[len(aggHeaders):] {
+		c.Text = ""
+	}
+}
+
+// fillFlowRow renders one per-flow row. addrBuf is scratch space returned for
+// reuse by the next row.
+func fillFlowRow(row []*tview.TableCell, v statEntry, showProcInfo bool, addrBuf []byte) []byte {
+	row[0].Text = formatBitrate(v.Bitrate)
+	row[1].Text = strconv.FormatUint(v.Packets, 10)
+	row[2].Text = strconv.FormatUint(v.Bytes, 10)
+	row[3].Text = v.Proto
+	row[4].Text = v.AppProto
+
+	switch v.Proto {
+	case protoICMPv4, protoICMPv6:
+		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
+		row[5].Text = string(addrBuf)
+		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		row[6].Text = string(addrBuf)
+		row[7].Text = strconv.Itoa(int(v.SrcPort))
+		row[8].Text = strconv.Itoa(int(v.DstPort))
+	case protoESP, protoAH:
+		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
+		row[5].Text = string(addrBuf)
+		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		row[6].Text = string(addrBuf)
+		spi := uint32(v.SrcPort)<<16 | uint32(v.DstPort)
+		addrBuf = append(addrBuf[:0], '0', 'x')
+		addrBuf = strconv.AppendUint(addrBuf, uint64(spi), 16)
+		row[7].Text = string(addrBuf)
+		row[8].Text = ""
+	case protoGRE:
+		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
+		row[5].Text = string(addrBuf)
+		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		row[6].Text = string(addrBuf)
+		row[7].Text = greInnerName(v.SrcPort)
+		addrBuf = append(addrBuf[:0], '0', 'x')
+		addrBuf = appendHex16(addrBuf, v.DstPort)
+		row[8].Text = string(addrBuf)
+	case protoOSPF:
+		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
+		row[5].Text = string(addrBuf)
+		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		row[6].Text = string(addrBuf)
+		row[7].Text = ospfTypeName(v.SrcPort)
+		addrBuf = append(addrBuf[:0], 'v')
+		addrBuf = strconv.AppendUint(addrBuf, uint64(v.DstPort), 10)
+		row[8].Text = string(addrBuf)
+	case protoARP:
+		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
+		row[5].Text = string(addrBuf)
+		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		row[6].Text = string(addrBuf)
+		row[7].Text = arpOpName(v.SrcPort)
+		row[8].Text = ""
+	default:
+		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
+		addrBuf = append(addrBuf, ':')
+		addrBuf = strconv.AppendUint(addrBuf, uint64(v.SrcPort), 10)
+		row[5].Text = string(addrBuf)
+
+		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		addrBuf = append(addrBuf, ':')
+		addrBuf = strconv.AppendUint(addrBuf, uint64(v.DstPort), 10)
+		row[6].Text = string(addrBuf)
+
+		row[7].Text = ""
+		row[8].Text = ""
+	}
+
+	if showProcInfo {
+		pidStr := ""
+		if v.Pid > 0 {
+			pidStr = strconv.FormatInt(int64(v.Pid), 10)
+		}
+
+		row[9].Text = pidStr
+		row[10].Text = v.Comm
+		row[11].Text = v.CGroup
+	}
+
+	return addrBuf
 }
