@@ -23,6 +23,17 @@ struct {
   __type(value, sockinfo);
 } sock_info SEC(".maps");
 
+// Cleared at load (applyTaskHelper) when cgroup_skb or cgroup/sock_create
+// programs cannot call bpf_get_current_task (before ~5.5); the verifier then
+// folds both uses away. CO-RE cannot guard it: the helper exists on those
+// kernels, just not for these program types.
+volatile const __u8 task_helper_ok = 1;
+
+// Cleared at load when cgroup/sock_create programs cannot call
+// bpf_get_socket_cookie (5.4): sock_info cannot be keyed, so the sock
+// programs do nothing and Go leaves them unattached.
+volatile const __u8 sock_cookie_ok = 1;
+
 static inline __attribute__((always_inline)) void
 process_cgroup_skb(struct __sk_buff *skb, __u8 dir) {
   if (!mark_ok(skb->mark)) {
@@ -57,7 +68,9 @@ process_cgroup_skb(struct __sk_buff *skb, __u8 dir) {
   }
 
   // Branch folded at load time via cgrpfs_magic.
-  if (cgrpfs_magic == CGROUP2_FSMAGIC) {
+  // Without the task helper the v1 walk is out of reach; the socket's v2
+  // cgroup (under /sys/fs/cgroup/unified on hybrid hosts) is the best left.
+  if (cgrpfs_magic == CGROUP2_FSMAGIC || !task_helper_ok) {
     key.cgroupid = bpf_skb_cgroup_id(skb);
   } else {
     key.cgroupid = get_current_cgroup_id_v1();
@@ -70,6 +83,10 @@ process_cgroup_skb(struct __sk_buff *skb, __u8 dir) {
 
 SEC("cgroup/sock_create")
 int cgroup_sock_create(struct bpf_sock *sk) {
+  if (!sock_cookie_ok) {
+    return ALLOW_SK;
+  }
+
   __u64 cookie = bpf_get_socket_cookie(sk);
   // High 32 bits hold TGID (userspace PID).
   sockinfo ski = {
@@ -80,8 +97,10 @@ int cgroup_sock_create(struct bpf_sock *sk) {
   bpf_get_current_comm(ski.comm, sizeof(ski.comm));
   // A userspace socket is created in its creator's namespace (this hook
   // does not run for kernel sockets, which may name another one).
-  struct task_struct *task = (struct task_struct *)bpf_get_current_task();
-  ski.netns = BPF_CORE_READ(task, nsproxy, net_ns, ns.inum);
+  if (task_helper_ok) {
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    ski.netns = BPF_CORE_READ(task, nsproxy, net_ns, ns.inum);
+  }
 
   bpf_map_update_elem(&sock_info, &cookie, &ski, BPF_ANY);
 
@@ -92,6 +111,10 @@ int cgroup_sock_create(struct bpf_sock *sk) {
 // map doesn't carry dead bindings until natural eviction.
 SEC("cgroup/sock_release")
 int cgroup_sock_release(struct bpf_sock *sk) {
+  if (!sock_cookie_ok) {
+    return ALLOW_SK;
+  }
+
   __u64 cookie = bpf_get_socket_cookie(sk);
   if (likely(cookie != 0)) {
     bpf_map_delete_elem(&sock_info, &cookie);

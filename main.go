@@ -119,6 +119,7 @@ func run() int {
 		}
 
 		cgroupSkbSpec := loadAndPatchSpec("CGroupSKB", loadCgroupSkb, cgroupFsMagic)
+		compat := applyCgroupCompat(cgroupSkbSpec)
 
 		var objsCgroupSkb cgroupSkbObjects
 		if err := cgroupSkbSpec.LoadAndAssign(&objsCgroupSkb, nil); err != nil {
@@ -150,7 +151,7 @@ func run() int {
 
 		cGroupCacheInit()
 
-		links = startCgroup(objsCgroupSkb, *useCGroup, links)
+		links = startCgroup(objsCgroupSkb, *useCGroup, compat, links)
 		links = startCGroupTrace(objsCgroup, links)
 
 		rd, err := cGroupWatcher(objsCgroup)

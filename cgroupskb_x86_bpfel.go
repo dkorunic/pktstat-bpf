@@ -177,6 +177,8 @@ const (
 	cgroupSkbVarFilterProtos       = "filter_protos"
 	cgroupSkbVarFilterProtosOn     = "filter_protos_on"
 	cgroupSkbVarResolveEnabled     = "resolve_enabled"
+	cgroupSkbVarSockCookieOk       = "sock_cookie_ok"
+	cgroupSkbVarTaskHelperOk       = "task_helper_ok"
 )
 
 // loadCgroupSkb returns the embedded CollectionSpec for cgroupSkb.
@@ -262,6 +264,8 @@ type cgroupSkbVariableSpecs struct {
 	FilterProtos   *ebpf.VariableSpec `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.VariableSpec `ebpf:"filter_protos_on"`
 	ResolveEnabled *ebpf.VariableSpec `ebpf:"resolve_enabled"`
+	SockCookieOk   *ebpf.VariableSpec `ebpf:"sock_cookie_ok"`
+	TaskHelperOk   *ebpf.VariableSpec `ebpf:"task_helper_ok"`
 }
 
 // cgroupSkbObjects contains all objects after they have been loaded into the kernel.
@@ -330,6 +334,8 @@ type cgroupSkbVariables struct {
 	FilterProtos   *ebpf.Variable `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.Variable `ebpf:"filter_protos_on"`
 	ResolveEnabled *ebpf.Variable `ebpf:"resolve_enabled"`
+	SockCookieOk   *ebpf.Variable `ebpf:"sock_cookie_ok"`
+	TaskHelperOk   *ebpf.Variable `ebpf:"task_helper_ok"`
 }
 
 // cgroupSkbPrograms contains all programs after they have been loaded into the kernel.

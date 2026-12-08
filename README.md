@@ -132,7 +132,7 @@ The author has given several eBPF talks, available below along with the accompan
 
 ## Requirements
 
-The eBPF programs need a kernel with BTF and at least Linux **5.2**: every mode keeps its load-time settings in read-only global variables (a `.rodata` map), which older kernels cannot create. Beyond that, each mode has its own floor, measured on real kernels (see [Tested kernels](#tested-kernels)): KProbes and drops from **5.4** (the oldest upstream kernel tested above the 5.2 floor), XDP from **5.9**, cgroup from **5.10** and TC from **6.6**. Enterprise kernels often backport these features: RHEL 8 (4.18) runs KProbes, drops and XDP, and RHEL 9 (5.14) and SUSE 15 SP6 (6.4) run every mode, including TC. On current distributions (Debian 13, Ubuntu 24.04 and later, RHEL 9/10) all modes work.
+The eBPF programs need a kernel with BTF and at least Linux **5.2**: every mode keeps its load-time settings in read-only global variables (a `.rodata` map), which older kernels cannot create. Beyond that, each mode has its own floor, measured on real kernels (see [Tested kernels](#tested-kernels)): KProbes, drops and cgroup from **5.4** (the oldest upstream kernel tested above the 5.2 floor), XDP from **5.9** and TC from **6.6**. Enterprise kernels often backport these features: RHEL 8 (4.18) runs KProbes, drops and XDP, and RHEL 9 (5.14) and SUSE 15 SP6 (6.4) run every mode, including TC. On current distributions (Debian 13, Ubuntu 24.04 and later, RHEL 9/10) all modes work.
 
 Loading eBPF programs typically requires root privileges. Additionally, pointer arithmetic in the eBPF code causes the [eBPF verifier](https://docs.kernel.org/bpf/verifier.html) to reject non-root use explicitly. The kernel must have BTF enabled, and certain features require more recent kernels, as shown in the table below.
 
@@ -151,7 +151,7 @@ The following table maps capture modes to their requirements and expected perfor
 | Generic [PCAP](https://github.com/dkorunic/pktstat) | Yes     | Yes    | Low            | No                                         | Any             | No                |
 | [AF_PACKET](https://github.com/dkorunic/pktstat)    | Yes     | Yes    | Medium         | No                                         | v2.2            | No                |
 | KProbes                                             | Yes     | Yes    | Medium+        | **Yes** (command, process ID, cgroup path) | v5.4            | No                |
-| Cgroup (SKB)                                        | Yes     | Yes    | Medium+        | Partial (command, process ID)              | v5.10           | No                |
+| Cgroup (SKB)                                        | Yes     | Yes    | Medium+        | Partial (command, process ID)              | v5.4            | No                |
 | TC (SchedACT)                                       | Yes     | Yes    | **High**       | No                                         | v6.6            | No                |
 | XDP Generic                                         | Yes     | **No** | **High**       | No                                         | v5.9            | No                |
 | XDP Native                                          | Yes     | **No** | **Very high**  | No                                         | v5.9            | No                |
@@ -168,8 +168,8 @@ The table below comes from [bpfcompat](https://github.com/Kernel-Guard/bpfcompat
 | Ubuntu 16.04        | 4.4.0-210-generic           | ✗¹  | ✗¹  | ✗¹      | ✗¹     | ✗¹    | ✗¹       |
 | Ubuntu 18.04        | 4.15.0-212-generic          | ✗¹  | ✗¹  | ✗¹      | ✗¹     | ✗¹    | ✗¹       |
 | Rocky Linux 8       | 4.18.0-553.el8_10           | ✗²  | ✓   | ✓       | ✗⁴     | ✓     | ✓        |
-| Ubuntu 20.04        | 5.4.0-216-generic           | ✗²  | ✗³  | ✓       | ✗⁶     | ✓     | ✓        |
-| Ubuntu 20.10        | 5.8.0-63-generic            | ✗²  | ✗³  | ✓       | ✗⁵     | ✓     | ✓        |
+| Ubuntu 20.04        | 5.4.0-216-generic           | ✗²  | ✗³  | ✓       | ✓⁵     | ✓     | ✓        |
+| Ubuntu 20.10        | 5.8.0-63-generic            | ✗²  | ✗³  | ✓       | ✓      | ✓     | ✓        |
 | Debian 11           | 5.10.0-46-cloud             | ✗²  | ✓   | ✓       | ✓      | ✓     | ✓        |
 | Amazon Linux 2      | 5.10.260-259.1054.amzn2     | ✗²  | ✓   | ✓       | ✗⁴     | ✓     | ✓        |
 | Rocky Linux 9       | 5.14.0-741.22.1.el9_9       | ✓   | ✓   | ✓       | ✓      | ✓     | ✓        |
@@ -189,8 +189,7 @@ The table below comes from [bpfcompat](https://github.com/Kernel-Guard/bpfcompat
 2. TC attaches through TCX, which is upstream from 6.6 only (`tcx not supported`). RHEL 9 and SUSE 15 SP6 backport it.
 3. XDP attaches through a BPF link, which XDP has from 5.9 (`bpf_link not supported` on 5.4, `create link: invalid argument` on 5.8). RHEL 8 backports it.
 4. These hosts mount only cgroup v1, and cgroup mode attaches to a v2 hierarchy (`create link: bad file descriptor`). Mounting cgroup2 should help, but this was not tested.
-5. The `cgroup/sock_release` hook, which ends a socket's PID attribution, is upstream from 5.9.
-6. `bpf_get_current_task` is not available to `cgroup_skb` programs on 5.4.
+5. On 5.4, cgroup programs cannot call `bpf_get_current_task` or `bpf_get_socket_cookie`. cgroup mode detects this at start and runs without process attribution (command, PID) and network namespaces. Its cgroup is the socket's cgroup v2 one. Before 5.9 there is no `cgroup/sock_release` hook, so closed sockets leave the PID table by LRU eviction instead.
 
 Other version-dependent features: `--bpf-stats` needs 5.8 (older kernels log a warning and run without it); drop reasons in `--drops` need 5.17 (older kernels count drops without a reason); `--nat` needs the `nf_nat` module and otherwise warns and runs without it. Oracle Linux 9 UEK7 (5.15) was in the matrix, but bpfcompat could not boot its profile.
 

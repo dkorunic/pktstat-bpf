@@ -12,6 +12,7 @@ import (
 	"slices"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/features"
 	"github.com/cilium/ebpf/link"
 )
@@ -225,7 +226,83 @@ func startTC(objs tcObjects, ifaces []*net.Interface, links []link.Link) []link.
 //
 //	[]link.Link: The updated slice of link.Link objects, now including the newly attached cgroup
 //	             links.
-func startCgroup(objs cgroupSkbObjects, cgroupPath string, links []link.Link) []link.Link {
+//
+// cgroupCompat says which socket hooks startCgroup may attach.
+type cgroupCompat struct {
+	sockCreate  bool // sock_info can be filled: PID/comm attribution works
+	sockRelease bool // cgroup/sock_release exists (5.9)
+}
+
+// applyCgroupCompat adapts the cgroup spec to older kernels, where these
+// program types lack helpers the BPF side uses (all present by 5.8):
+//   - no bpf_get_current_task: clears task_helper_ok, dropping the cgroup v1
+//     walk (bpf_skb_cgroup_id instead) and the socket's netns;
+//   - no bpf_get_socket_cookie in cgroup/sock_create (5.4): clears
+//     sock_cookie_ok, so the sock programs do nothing and stay unattached;
+//   - no cgroup/sock_release hook (before 5.9): loads that program as a
+//     sock_create one, never attached; sock_info then ages out by LRU.
+func applyCgroupCompat(spec *ebpf.CollectionSpec) cgroupCompat {
+	c := cgroupCompat{sockCreate: true, sockRelease: haveSockRelease()}
+
+	if features.HaveProgramHelper(ebpf.CGroupSKB, asm.FnGetCurrentTask) != nil ||
+		features.HaveProgramHelper(ebpf.CGroupSock, asm.FnGetCurrentTask) != nil {
+		log.Printf("Kernel lacks bpf_get_current_task for cgroup programs: no cgroup v1 paths or netns in cgroup mode")
+		setSpecFlag(spec, "task_helper_ok", 0)
+	}
+
+	if features.HaveProgramHelper(ebpf.CGroupSock, asm.FnGetSocketCookie) != nil {
+		log.Printf("Kernel lacks bpf_get_socket_cookie for cgroup/sock_create: no PID attribution in cgroup mode")
+		setSpecFlag(spec, "sock_cookie_ok", 0)
+
+		c.sockCreate, c.sockRelease = false, false
+	}
+
+	if !c.sockRelease {
+		if p, ok := spec.Programs["cgroup_sock_release"]; ok && p != nil {
+			p.AttachType = ebpf.AttachCGroupInetSockCreate
+		}
+	}
+
+	return c
+}
+
+// setSpecFlag sets a u8 volatile const; fatal on failure, since a flag left
+// set would make the load fail on the very kernels it exists for.
+func setSpecFlag(spec *ebpf.CollectionSpec, name string, val uint8) {
+	v, ok := spec.Variables[name]
+	if !ok || v == nil {
+		log.Fatalf("BPF variable %s missing", name)
+	}
+
+	err := v.Set(val)
+	if err != nil {
+		log.Fatalf("Unable to set %s: %v", name, err)
+	}
+}
+
+// haveSockRelease reports whether the kernel accepts a program for the
+// cgroup/sock_release hook (5.9); older kernels reject the attach type at
+// load time.
+func haveSockRelease() bool {
+	prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+		Type:       ebpf.CGroupSock,
+		AttachType: ebpf.AttachCgroupInetSockRelease,
+		Instructions: asm.Instructions{
+			asm.Mov.Imm(asm.R0, 1),
+			asm.Return(),
+		},
+		License: "MIT",
+	})
+	if err != nil {
+		return false
+	}
+
+	_ = prog.Close()
+
+	return true
+}
+
+func startCgroup(objs cgroupSkbObjects, cgroupPath string, compat cgroupCompat, links []link.Link) []link.Link {
 	var l link.Link
 
 	err := features.HaveProgramType(ebpf.CGroupSKB)
@@ -237,27 +314,34 @@ func startCgroup(objs cgroupSkbObjects, cgroupPath string, links []link.Link) []
 		log.Fatalf("Error checking CGroupSKB support: %v", err)
 	}
 
-	l, err = link.AttachCgroup(link.CgroupOptions{
-		Program: objs.CgroupSockCreate,
-		Attach:  ebpf.AttachCGroupInetSockCreate,
-		Path:    cgroupPath,
-	})
-	if err != nil {
-		log.Fatalf("Error attaching CgroupSockCreate to %s: %v", cgroupPath, err)
+	if compat.sockCreate {
+		l, err = link.AttachCgroup(link.CgroupOptions{
+			Program: objs.CgroupSockCreate,
+			Attach:  ebpf.AttachCGroupInetSockCreate,
+			Path:    cgroupPath,
+		})
+		if err != nil {
+			log.Fatalf("Error attaching CgroupSockCreate to %s: %v", cgroupPath, err)
+		}
+
+		links = append(links, l)
 	}
 
-	links = append(links, l)
-
-	// Best-effort sock_release (kernel ≥5.4); LRU eviction is the fallback.
-	l, err = link.AttachCgroup(link.CgroupOptions{
-		Program: objs.CgroupSockRelease,
-		Attach:  ebpf.AttachCgroupInetSockRelease,
-		Path:    cgroupPath,
-	})
-	if err != nil {
-		log.Printf("Unable to attach CgroupSockRelease to %s (requires kernel >=5.4): %v", cgroupPath, err)
-	} else {
-		links = append(links, l)
+	// Best-effort sock_release (kernel ≥5.9); LRU eviction is the fallback.
+	switch {
+	case compat.sockRelease:
+		l, err = link.AttachCgroup(link.CgroupOptions{
+			Program: objs.CgroupSockRelease,
+			Attach:  ebpf.AttachCgroupInetSockRelease,
+			Path:    cgroupPath,
+		})
+		if err != nil {
+			log.Printf("Unable to attach CgroupSockRelease to %s: %v", cgroupPath, err)
+		} else {
+			links = append(links, l)
+		}
+	case compat.sockCreate:
+		log.Printf("Kernel lacks cgroup/sock_release (needs 5.9): stale sockets age out of sock_info by LRU")
 	}
 
 	l, err = link.AttachCgroup(link.CgroupOptions{

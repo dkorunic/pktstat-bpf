@@ -681,3 +681,36 @@ func TestSplitIfaceNames(t *testing.T) {
 		t.Errorf("splitIfaceNames = %q, want %q", got, want)
 	}
 }
+
+// TestSetSpecFlagCgroupCompat pins the cgroup-mode compat flags: both must
+// exist as u8 defaulting to 1, and setSpecFlag must clear them, or older
+// kernels would keep the helper calls they cannot load.
+func TestSetSpecFlagCgroupCompat(t *testing.T) {
+	t.Parallel()
+
+	spec, err := loadCgroupSkb()
+	if err != nil {
+		t.Fatalf("loadCgroupSkb: %v", err)
+	}
+
+	for _, name := range []string{"task_helper_ok", "sock_cookie_ok"} {
+		v, ok := spec.Variables[name]
+		if !ok {
+			t.Fatalf("%s missing from cgroup spec", name)
+		}
+
+		var got uint8
+
+		err = v.Get(&got)
+		if err != nil || got != 1 {
+			t.Fatalf("%s default = %d (err %v), want 1", name, got, err)
+		}
+
+		setSpecFlag(spec, name, 0)
+
+		err = v.Get(&got)
+		if err != nil || got != 0 {
+			t.Errorf("%s after setSpecFlag = %d (err %v), want 0", name, got, err)
+		}
+	}
+}
