@@ -408,7 +408,3 @@ pktstat-bpf --kprobes --timeout 5s --aggregate-by comm --exit-over 50Mbps
 
 > [!NOTE]
 > Which capture mode you pick changes what the total *means*. `--cgroup` counts `skb->len`, closest to real bandwidth. `--kprobes` counts payload bytes handed down from userspace at hooks like `tcp_sendmsg`, which is not the same as wire bytes. For bandwidth threshold checks against a cgroup, prefer `--cgroup`. See [Byte and packet accounting](#byte-and-packet-accounting).
-
-## Star History
-
-[![Star History Chart](https://star-history.dera.page/svg?repos=dkorunic/pktstat,dkorunic/pktstat-bpf&type=Date)](https://star-history.com/#dkorunic/pktstat&dkorunic/pktstat-bpf&Date)
