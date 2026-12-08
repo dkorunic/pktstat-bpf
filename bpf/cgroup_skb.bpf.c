@@ -25,13 +25,13 @@ struct {
 
 static inline __attribute__((always_inline)) void
 process_cgroup_skb(struct __sk_buff *skb, __u8 dir) {
-  void *data = (void *)(long)skb->data;
+  pkt_ctx pc = {.skb = skb, .data = (void *)(long)skb->data};
   void *data_end = (void *)(long)skb->data_end;
   __u64 pkt_len = skb->len;
 
   // cgroup_skb sees the packet at L3; bypass the eth parse.
   statkey key;
-  if (!process_l3(data, data_end, bpf_ntohs(skb->protocol), &key)) {
+  if (!process_l3(&pc, pc.data, data_end, bpf_ntohs(skb->protocol), &key)) {
     return;
   }
 

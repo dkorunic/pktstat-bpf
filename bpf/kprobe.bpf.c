@@ -16,6 +16,77 @@
 #define PKTSTAT_NEEDS_CGROUP_HELPERS
 #include "counter_common.h"
 
+// Before 6.4 the iov_iter iovec pointer was named iov, not __iov.
+struct iov_iter___pre64 {
+  const struct iovec *iov;
+} __attribute__((preserve_access_index));
+
+// sniff_tcp_sendmsg sniffs L7 from the sender's own buffer. Outbound TCP
+// payload lives in skb page fragments, out of reach of the linear-data
+// sniff at ip_local_out, so this is the only place KProbes mode can see it.
+// The kprobe runs in the sender's context, so the user pointer is readable;
+// a read fault (page not resident) just leaves the flow for a later send.
+// Only the first iovec segment is peeked. Skipped (CO-RE) on kernels
+// without iov_iter.iter_type (<5.14).
+//
+// key comes from process_tcp(false, ...): src = local, the same orientation
+// as the ip_local_out packet header, so both paths share one flowkey.
+static __attribute__((noinline)) void
+sniff_tcp_sendmsg(struct msghdr *msg, size_t size, const statkey *key) {
+  if (size < L7_SHORT_PEEK_LEN ||
+      !bpf_core_field_exists(msg->msg_iter.iter_type)) {
+    return;
+  }
+
+  flowkey fk;
+  if (!l7_flowkey(key, &fk)) {
+    return;
+  }
+
+  __u8 type = BPF_CORE_READ(msg, msg_iter.iter_type);
+  __u64 off = BPF_CORE_READ(msg, msg_iter.iov_offset);
+  const __u8 *base;
+  __u64 seg;
+
+  if (bpf_core_enum_value_exists(enum iter_type, ITER_UBUF) &&
+      type == bpf_core_enum_value(enum iter_type, ITER_UBUF)) {
+    // ubuf + iov_offset is the cursor; count is what remains.
+    base = (const __u8 *)BPF_CORE_READ(msg, msg_iter.ubuf);
+    seg = BPF_CORE_READ(msg, msg_iter.count);
+  } else if (type == bpf_core_enum_value(enum iter_type, ITER_IOVEC)) {
+    const struct iovec *iov;
+    if (bpf_core_field_exists(msg->msg_iter.__iov)) {
+      iov = BPF_CORE_READ(msg, msg_iter.__iov);
+    } else {
+      iov = BPF_CORE_READ((struct iov_iter___pre64 *)&msg->msg_iter, iov);
+    }
+    base = (const __u8 *)BPF_CORE_READ(iov, iov_base);
+    __u64 len = BPF_CORE_READ(iov, iov_len);
+    seg = len > off ? len - off : 0;
+  } else {
+    return;
+  }
+
+  if (seg > size) {
+    seg = size;
+  }
+
+  __u32 peek = L7_PEEK_LEN;
+  if (seg < L7_PEEK_LEN) {
+    if (seg < L7_SHORT_PEEK_LEN) {
+      return;
+    }
+    peek = L7_SHORT_PEEK_LEN;
+  }
+
+  __u8 buf[L7_PEEK_LEN] = {};
+  if (bpf_probe_read_user(buf, peek, base + off) != 0) {
+    return;
+  }
+
+  l7_store(&fk, buf, peek, IPPROTO_TCP);
+}
+
 SEC("kprobe/tcp_sendmsg")
 int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
   statkey key;
@@ -34,6 +105,7 @@ int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
 
   key.dir = DIR_OUT;
   update_val(&key, size);
+  sniff_tcp_sendmsg(msg, size, &key);
 
   return 0;
 }

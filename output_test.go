@@ -1556,3 +1556,31 @@ func TestParseHostOrPrefixMapped(t *testing.T) {
 		t.Errorf("mapped prefix shorter than /96: err = %v, want errShortMappedPrefix", err)
 	}
 }
+
+func TestSortAgg(t *testing.T) {
+	t.Parallel()
+
+	rows := func() []aggEntry {
+		return []aggEntry{
+			{Key: "b", Bytes: 300, Packets: 1},
+			{Key: "c", Bytes: 200, Packets: 9},
+			{Key: "a", Bytes: 100, Packets: 5},
+		}
+	}
+
+	const byKey = "a,b,c"
+
+	for idx, want := range map[int32]string{0: "b,c,a", 1: "c,a,b", 2: "b,c,a", 3: byKey, 6: byKey} {
+		r := rows()
+		sortAgg(r, idx)
+
+		keys := make([]string, 0, len(r))
+		for _, e := range r {
+			keys = append(keys, e.Key)
+		}
+
+		if got := strings.Join(keys, ","); got != want {
+			t.Errorf("sortAgg(idx %d) order = %q, want %q", idx, got, want)
+		}
+	}
+}

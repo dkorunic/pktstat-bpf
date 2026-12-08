@@ -398,14 +398,21 @@ func readFlows(pktCount, l7Map, totalCount *ebpf.Map, startTime time.Time,
 	}
 
 	if totalErr == nil {
-		if share := unattributedShare(total.Bytes, m); share > lossWarnShare {
-			_, _ = fmt.Fprintf(os.Stderr,
-				"Warning: %.1f%% of bytes are not attributed to any flow (LRU eviction); raise --max-entries\n",
-				percent*share)
-		}
+		warnUnattributed(total.Bytes, m)
 	}
 
 	return m, nil
+}
+
+// warnUnattributed prints the LRU-loss warning on stderr when the
+// eviction-proof total shows pkt_count lost flows. rows must be the
+// cumulative, unfiltered per-flow rows read after total.
+func warnUnattributed(total uint64, rows []statEntry) {
+	if share := unattributedShare(total, rows); share > lossWarnShare {
+		_, _ = fmt.Fprintf(os.Stderr,
+			"Warning: %.1f%% of bytes are not attributed to any flow (LRU eviction); raise --max-entries\n",
+			percent*share)
+	}
 }
 
 // percent scales a [0,1] share for display.
@@ -470,11 +477,21 @@ func runInterval(ctx context.Context, pktCount, l7Map, totalCount *ebpf.Map, sta
 
 			exceeded = emitAggregate([]aggEntry{delta})
 		} else {
+			// Totals first, as in readFlows, so traffic during the read
+			// cannot fake a loss.
+			total, totalErr := readTotals(totalCount, startTime)
+
 			m, err := processMap(pktCount, l7Map, startTime, func([]statEntry) {}, nil)
 
 			partial := errors.Is(err, ebpf.ErrIterationAborted)
 			if err != nil && !partial {
 				return false, err
+			}
+
+			// Before flowDeltas, which rewrites m in place: the check needs
+			// cumulative counters to compare with the cumulative total.
+			if totalErr == nil && !partial {
+				warnUnattributed(total.Bytes, m)
 			}
 
 			m = filterRows(flowDeltas(m, &prevFlows, dur, partial), flowFilter)

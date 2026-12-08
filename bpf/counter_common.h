@@ -341,58 +341,109 @@ sniff_app_proto(const __u8 *buf, __u32 peek_len, __u8 l4_proto) {
   return APP_PROTO_UNKNOWN;
 }
 
-// detect_and_cache_l7 fills flow_app_proto for the flow described by `key`
-// using direct packet access. Called from process_ip4/process_ip6 in the
-// TCP/UDP cases. `transport` points to the L4 header; `l4_hdr_len` is its
-// computed byte length (TCP doff*4, UDP 8). Bounds-checks against data_end.
+// l7_flowkey builds the flow_app_proto key for `key` and reports whether the
+// flow still needs sniffing: not under --aggregate, not filtered out, and
+// not cached yet (identified or UNKNOWN). After the first decisive sniff the
+// per-packet cost is this one LRU_HASH lookup. That map is non-per-CPU, so
+// hot flows share a cache line across cores — accepted: per-flow state is
+// rare-write/heavy-read, and LRU_PERCPU_HASH would give per-CPU answers.
+static inline __attribute__((always_inline)) bool
+l7_flowkey(const statkey *key, flowkey *fk) {
+  if (aggregate_only) {
+    return false;
+  }
+
+  if (filter_enabled && !filter_match(key)) {
+    return false;
+  }
+
+  __builtin_memset(fk, 0, sizeof(*fk));
+  fk->srcip = key->srcip;
+  fk->dstip = key->dstip;
+  fk->src_port = key->src_port;
+  fk->dst_port = key->dst_port;
+  fk->proto = key->proto;
+
+  return bpf_map_lookup_elem(&flow_app_proto, fk) == NULL;
+}
+
+// l7_store sniffs buf and caches the verdict. A short peek (< L7_PEEK_LEN)
+// can confirm a signature but cannot rule one out, so its UNKNOWN is not
+// cached: under BPF_NOEXIST the first write wins for the flow's lifetime.
+static inline __attribute__((always_inline)) void
+l7_store(const flowkey *fk, const __u8 *buf, __u32 peek_len, __u8 l4_proto) {
+  __u8 app = sniff_app_proto(buf, peek_len, l4_proto);
+  if (peek_len < L7_PEEK_LEN && app == APP_PROTO_UNKNOWN) {
+    return;
+  }
+
+  // BPF_NOEXIST is safe: concurrent writers for one flow agree.
+  bpf_map_update_elem(&flow_app_proto, fk, &app, BPF_NOEXIST);
+}
+
+// pkt_ctx carries what the L7 slow path needs through the always_inline
+// parse chain. skb is NULL under XDP, which has no bpf_skb_load_bytes; the
+// branch then folds away. data is the packet start that skb_load_bytes
+// offsets are relative to (L2 under TC, L3 under cgroup_skb).
+typedef struct pkt_ctx_t {
+  struct __sk_buff *skb;
+  void *data;
+} pkt_ctx;
+
+// detect_and_cache_l7 fills flow_app_proto for the flow described by `key`.
+// Called from process_ip4/process_ip6 in the TCP/UDP cases. `transport`
+// points to the L4 header, `l4_hdr_len` is its length (TCP doff*4, UDP 8)
+// and `l4_len` the L4 length the IP header declares (header + payload).
 //
-// Skips the sniff when the flow is already cached (identified or UNKNOWN),
-// so the per-packet cost after the first packet with ≥ L7_PEEK_LEN payload
-// is one BPF_MAP_TYPE_LRU_HASH lookup. That map is non-per-CPU; on
-// multi-core systems hot flows will contend on the same cache line. This is
-// an accepted trade-off: per-flow state is rare-write/heavy-read, and the
-// alternative (LRU_PERCPU_HASH) would give inconsistent per-CPU results.
+// The peek is bounded by l4_len, not data_end: data_end may include
+// Ethernet padding, and sniffing padding could misfire (a 1-byte UDP 0x01
+// padded with zeros reads as a WireGuard handshake).
+//
+// Direct packet access covers only the skb's linear data. A local socket's
+// TCP payload, and anything crossing a veth, sits in page fragments past
+// data_end, so TC/cgroup_skb fall back to bpf_skb_load_bytes, which reads
+// fragments too. Taken only for flows not yet cached.
 //
 // Must remain always_inline: direct packet access (PTR_TO_PACKET /
 // PTR_TO_PACKET_END) cannot cross BPF-to-BPF call boundaries in TC/XDP
 // programs — the verifier loses the packet-pointer type information when
 // those pointers are passed as arguments to a noinline sub-program.
 static inline __attribute__((always_inline)) void
-detect_and_cache_l7(void *transport, void *data_end,
-                    __u8 l4_proto, __u32 l4_hdr_len, const statkey *key) {
-  // Folded at load time under --aggregate: L7 sniffing is per-flow state that
-  // a grand total never reads, and it is the more expensive half of the
-  // per-packet work (a map lookup plus a byte-pattern match).
-  if (aggregate_only) {
+detect_and_cache_l7(const pkt_ctx *pc, void *transport, void *data_end,
+                    __u8 l4_proto, __u32 l4_hdr_len, __u32 l4_len,
+                    const statkey *key) {
+  if (l4_len < l4_hdr_len + L7_SHORT_PEEK_LEN) {
     return;
   }
 
-  if (filter_enabled && !filter_match(key)) {
+  flowkey fk;
+  if (!l7_flowkey(key, &fk)) {
     return;
   }
 
-  flowkey fk = {};
-  fk.srcip = key->srcip;
-  fk.dstip = key->dstip;
-  fk.src_port = key->src_port;
-  fk.dst_port = key->dst_port;
-  fk.proto = key->proto;
-
-  if (bpf_map_lookup_elem(&flow_app_proto, &fk) != NULL) {
-    return;
-  }
-
+  bool full = l4_len >= l4_hdr_len + L7_PEEK_LEN;
   void *payload = transport + l4_hdr_len;
-  if (unlikely(payload + L7_PEEK_LEN > data_end)) {
-    return;
+  __u8 buf[L7_PEEK_LEN] = {};
+
+  if (full) {
+    if (payload + L7_PEEK_LEN <= data_end) {
+      __builtin_memcpy(buf, payload, L7_PEEK_LEN);
+    } else if (!pc->skb ||
+               bpf_skb_load_bytes(pc->skb, (__u32)(payload - pc->data), buf,
+                                  L7_PEEK_LEN) != 0) {
+      return;
+    }
+  } else {
+    if (payload + L7_SHORT_PEEK_LEN <= data_end) {
+      __builtin_memcpy(buf, payload, L7_SHORT_PEEK_LEN);
+    } else if (!pc->skb ||
+               bpf_skb_load_bytes(pc->skb, (__u32)(payload - pc->data), buf,
+                                  L7_SHORT_PEEK_LEN) != 0) {
+      return;
+    }
   }
 
-  __u8 buf[L7_PEEK_LEN];
-  __builtin_memcpy(buf, payload, L7_PEEK_LEN);
-
-  __u8 app = sniff_app_proto(buf, L7_PEEK_LEN, l4_proto);
-  // Cache UNKNOWN to skip re-sniffing; BPF_NOEXIST safe (all writers agree).
-  bpf_map_update_elem(&flow_app_proto, &fk, &app, BPF_NOEXIST);
+  l7_store(&fk, buf, full ? L7_PEEK_LEN : L7_SHORT_PEEK_LEN, l4_proto);
 }
 
 // detect_and_cache_l7_skb is the skb-form counterpart for KProbes. Reads the
@@ -412,39 +463,29 @@ detect_and_cache_l7(void *transport, void *data_end,
 static __attribute__((noinline)) void
 detect_and_cache_l7_skb(struct sk_buff *skb, __u32 payload_off,
                         const statkey *key) {
-  if (aggregate_only) {
-    return;
-  }
-
-  if (filter_enabled && !filter_match(key)) {
-    return;
-  }
-
-  flowkey fk = {};
-  fk.srcip = key->srcip;
-  fk.dstip = key->dstip;
-  fk.src_port = key->src_port;
-  fk.dst_port = key->dst_port;
-  fk.proto = key->proto;
-
-  if (bpf_map_lookup_elem(&flow_app_proto, &fk) != NULL) {
+  flowkey fk;
+  if (!l7_flowkey(key, &fk)) {
     return;
   }
 
   unsigned char *head = (unsigned char *)BPF_CORE_READ(skb, head);
-  // Bail if linear data ends before peek length (avoids allocator garbage).
+  // Only linear data is readable here; past tail lies allocator garbage.
+  // Fragment payload (local TCP sends) is sniffed in tcp_sendmsg instead.
   __u32 tail = (__u32)BPF_CORE_READ(skb, tail);
+  __u32 peek = L7_PEEK_LEN;
   if (payload_off + L7_PEEK_LEN > tail) {
+    if (payload_off + L7_SHORT_PEEK_LEN > tail) {
+      return;
+    }
+    peek = L7_SHORT_PEEK_LEN;
+  }
+
+  __u8 buf[L7_PEEK_LEN] = {};
+  if (bpf_probe_read_kernel(buf, peek, head + payload_off) != 0) {
     return;
   }
 
-  __u8 buf[L7_PEEK_LEN];
-  if (bpf_probe_read_kernel(buf, sizeof(buf), head + payload_off) != 0) {
-    return;
-  }
-
-  __u8 app = sniff_app_proto(buf, L7_PEEK_LEN, key->proto);
-  bpf_map_update_elem(&flow_app_proto, &fk, &app, BPF_NOEXIST);
+  l7_store(&fk, buf, peek, key->proto);
 }
 
 // extract_tcp_flowkey_skb fills `key` (srcip, dstip, src_port, dst_port,
@@ -602,7 +643,8 @@ parse_arp(void *l3, void *data_end, statkey *key) {
 }
 
 static inline __attribute__((always_inline)) int
-process_ip4(struct iphdr *ip4, void *data_end, statkey *key) {
+process_ip4(const pkt_ctx *pc, struct iphdr *ip4, void *data_end,
+            statkey *key) {
   if (unlikely((void *)ip4 + sizeof(*ip4) > data_end)) {
     return NOK;
   }
@@ -619,6 +661,9 @@ process_ip4(struct iphdr *ip4, void *data_end, statkey *key) {
   }
 
   void *transport = (void *)ip4 + ip4_hdr_len;
+  // Declared L4 length; 0 when tot_len is unset (BIG TCP), which skips L7.
+  __u32 tot_len = bpf_ntohs(ip4->tot_len);
+  __u32 l4_len = tot_len > ip4_hdr_len ? tot_len - ip4_hdr_len : 0;
 
   MAP_V4_IN_V6(key->srcip, ip4->saddr);
   MAP_V4_IN_V6(key->dstip, ip4->daddr);
@@ -643,8 +688,8 @@ process_ip4(struct iphdr *ip4, void *data_end, statkey *key) {
     // doff is the TCP data offset in 32-bit words; <5 is malformed.
     __u8 doff = tcp->doff;
     if (likely(doff >= 5)) {
-      detect_and_cache_l7(transport, data_end, IPPROTO_TCP,
-                          (__u32)doff * 4, key);
+      detect_and_cache_l7(pc, transport, data_end, IPPROTO_TCP,
+                          (__u32)doff * 4, l4_len, key);
     }
     break;
   }
@@ -655,8 +700,8 @@ process_ip4(struct iphdr *ip4, void *data_end, statkey *key) {
     }
     key->src_port = bpf_ntohs(udp->source);
     key->dst_port = bpf_ntohs(udp->dest);
-    detect_and_cache_l7(transport, data_end, IPPROTO_UDP,
-                        (__u32)sizeof(*udp), key);
+    detect_and_cache_l7(pc, transport, data_end, IPPROTO_UDP,
+                        (__u32)sizeof(*udp), l4_len, key);
     break;
   }
   case IPPROTO_ICMP: {
@@ -679,7 +724,8 @@ process_ip4(struct iphdr *ip4, void *data_end, statkey *key) {
 }
 
 static inline __attribute__((always_inline)) int
-process_ip6(struct ipv6hdr *ip6, void *data_end, statkey *key) {
+process_ip6(const pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
+            statkey *key) {
   if (unlikely((void *)ip6 + sizeof(*ip6) > data_end)) {
     return NOK;
   }
@@ -691,6 +737,7 @@ process_ip6(struct ipv6hdr *ip6, void *data_end, statkey *key) {
   // = 8.
   __u8 nexthdr = ip6->nexthdr;
   void *transport = (void *)ip6 + sizeof(*ip6);
+  __u32 ext_len = 0; // extension-header bytes walked, for l4_len
   bool non_first_frag = false;
 
   // Cap at 2: deeper chains attribute to the last ext header (intentional).
@@ -711,14 +758,20 @@ process_ip6(struct ipv6hdr *ip6, void *data_end, statkey *key) {
       }
       nexthdr = ((__u8 *)transport)[0];
       transport += 8;
+      ext_len += 8;
     } else {
       if (unlikely(transport + 2 > data_end))
         return NOK;
       nexthdr = ((__u8 *)transport)[0];
       __u8 hdrlen = ((__u8 *)transport)[1];
       transport += ((__u32)(hdrlen + 1) * 8);
+      ext_len += ((__u32)(hdrlen + 1) * 8);
     }
   }
+
+  // Declared L4 length; 0 for a jumbogram (payload_len 0), which skips L7.
+  __u32 payload_len = bpf_ntohs(ip6->payload_len);
+  __u32 l4_len = payload_len > ext_len ? payload_len - ext_len : 0;
 
   // Valid for every fragment: the frag header carries the upper-layer proto.
   key->proto = nexthdr;
@@ -738,8 +791,8 @@ process_ip6(struct ipv6hdr *ip6, void *data_end, statkey *key) {
 
     __u8 doff = tcp->doff;
     if (likely(doff >= 5)) {
-      detect_and_cache_l7(transport, data_end, IPPROTO_TCP,
-                          (__u32)doff * 4, key);
+      detect_and_cache_l7(pc, transport, data_end, IPPROTO_TCP,
+                          (__u32)doff * 4, l4_len, key);
     }
     break;
   }
@@ -750,8 +803,8 @@ process_ip6(struct ipv6hdr *ip6, void *data_end, statkey *key) {
     }
     key->src_port = bpf_ntohs(udp->source);
     key->dst_port = bpf_ntohs(udp->dest);
-    detect_and_cache_l7(transport, data_end, IPPROTO_UDP,
-                        (__u32)sizeof(*udp), key);
+    detect_and_cache_l7(pc, transport, data_end, IPPROTO_UDP,
+                        (__u32)sizeof(*udp), l4_len, key);
     break;
   }
   case IPPROTO_ICMPV6: {
@@ -818,7 +871,8 @@ static inline __attribute__((always_inline)) void update_val(statkey *key,
 }
 
 static inline __attribute__((always_inline)) bool
-process_l3(void *l3, void *data_end, __u16 proto_host, statkey *key) {
+process_l3(const pkt_ctx *pc, void *l3, void *data_end, __u16 proto_host,
+           statkey *key) {
   // Skip the memset for non-IP traffic.
   if (proto_host != ETH_P_IP && proto_host != ETH_P_IPV6) {
     return false;
@@ -827,13 +881,14 @@ process_l3(void *l3, void *data_end, __u16 proto_host, statkey *key) {
   __builtin_memset(key, 0, sizeof(*key));
 
   if (proto_host == ETH_P_IP) {
-    return process_ip4((struct iphdr *)l3, data_end, key) == OK;
+    return process_ip4(pc, (struct iphdr *)l3, data_end, key) == OK;
   }
-  return process_ip6((struct ipv6hdr *)l3, data_end, key) == OK;
+  return process_ip6(pc, (struct ipv6hdr *)l3, data_end, key) == OK;
 }
 
 static inline __attribute__((always_inline)) void
-process_eth(void *data, void *data_end, __u64 pkt_len, __u8 dir) {
+process_eth(const pkt_ctx *pc, void *data_end, __u64 pkt_len, __u8 dir) {
+  void *data = pc->data;
   struct ethhdr *eth = data;
 
   if (unlikely((void *)eth + sizeof(*eth) > data_end)) {
@@ -867,7 +922,7 @@ process_eth(void *data, void *data_end, __u64 pkt_len, __u8 dir) {
   }
 
   statkey key;
-  if (!process_l3(l3, data_end, h_proto, &key)) {
+  if (!process_l3(pc, l3, data_end, h_proto, &key)) {
     return;
   }
 
@@ -877,18 +932,18 @@ process_eth(void *data, void *data_end, __u64 pkt_len, __u8 dir) {
 
 static inline __attribute__((always_inline)) void
 tc_process_packet(struct __sk_buff *skb, __u8 dir) {
-  void *data = (void *)(long)skb->data;
+  pkt_ctx pc = {.skb = skb, .data = (void *)(long)skb->data};
   void *data_end = (void *)(long)skb->data_end;
 
-  process_eth(data, data_end, skb->len, dir);
+  process_eth(&pc, data_end, skb->len, dir);
 }
 
 static inline __attribute__((always_inline)) void
 xdp_process_packet(struct xdp_md *xdp) {
-  void *data = (void *)(long)xdp->data;
+  pkt_ctx pc = {.skb = NULL, .data = (void *)(long)xdp->data};
   void *data_end = (void *)(long)xdp->data_end;
 
-  process_eth(data, data_end, bpf_xdp_get_buff_len(xdp), DIR_IN);
+  process_eth(&pc, data_end, bpf_xdp_get_buff_len(xdp), DIR_IN);
 }
 
 static inline __attribute__((always_inline)) bool
@@ -1100,6 +1155,9 @@ static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
   unsigned char *head = (unsigned char *)BPF_CORE_READ(skb, head);
   __u16 nh_off = BPF_CORE_READ(skb, network_header);
   __u32 skb_len = BPF_CORE_READ(skb, len);
+  // End of linear data, as an offset from head. Reads past it would return
+  // whatever follows in the allocation, not packet bytes.
+  __u32 tail = (__u32)BPF_CORE_READ(skb, tail);
 
   __u8 ip_proto;
   size_t ip_payload_len;
@@ -1153,9 +1211,9 @@ static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
       // 4 bytes: a fragment header's offset lives in bytes 2-3. Safe —
       // every header walked here is >= 8 bytes.
       __u8 ext[4];
-      if (bpf_probe_read_kernel(
-              ext, sizeof(ext), head + nh_off + sizeof(*iphdr) + ext_skip) !=
-          0) {
+      __u32 ext_off = (__u32)nh_off + (__u32)sizeof(*iphdr) + ext_skip;
+      if (ext_off + sizeof(ext) > tail ||
+          bpf_probe_read_kernel(ext, sizeof(ext), head + ext_off) != 0) {
         return 0;
       }
       if (ip_proto == IPPROTO_FRAGMENT) {
@@ -1195,8 +1253,8 @@ static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
   key->pid = pid;
 
   // 8 bytes cover every field decode_l4_meta reads (AH SPI ends at byte 8).
-  // On a failed read the helper zeroes the buffer, leaving the slots zero.
-  if (!non_first_frag) {
+  // Slots stay zero when the header is not in linear data or the read fails.
+  if (!non_first_frag && l4_off + 8 <= tail) {
     __u8 l4[8];
     if (bpf_probe_read_kernel(l4, sizeof(l4), head + l4_off) == 0) {
       decode_l4_meta(l4, ip_proto, key);

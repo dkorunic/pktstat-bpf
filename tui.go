@@ -7,12 +7,16 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
+	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -184,6 +188,22 @@ func drawTUI(pktCount, l7, totalCount *ebpf.Map, startTime time.Time) {
 
 	go updateStatsTable(app, statsTable, st, updateInfo, pktCount, l7, totalCount, startTime, done)
 
+	// tcell turns Ctrl-C into a key event, but a SIGTERM/SIGHUP (kill, closed
+	// ssh session) would otherwise end the process with the terminal still in
+	// raw mode. Stopping the app lets Run restore it before run's defers.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+
+	defer signal.Stop(sigCh)
+
+	go func() {
+		select {
+		case <-sigCh:
+			app.Stop()
+		case <-done:
+		}
+	}()
+
 	_ = app.SetRoot(grid, true).
 		SetFocus(statsTable).
 		Run()
@@ -306,7 +326,9 @@ func updateStatsTable(app *tview.Application, table *tview.Table, st *tuiState, 
 
 		if i := st.aggIdx.Load(); i >= 0 {
 			keyOf, _ := aggKeyFunc(aggKeys[i])
-			aggRows = topRows(aggregateStats(snapshot, keyOf, runDuration(startTime)), *topN)
+			aggRows = aggregateStats(snapshot, keyOf, runDuration(startTime))
+			sortAgg(aggRows, st.sortIdx.Load())
+			aggRows = topRows(aggRows, *topN)
 		}
 
 		shown := topRows(snapshot, *topN)
@@ -399,6 +421,19 @@ func updateStatsTable(app *tview.Application, table *tview.Table, st *tuiState, 
 		case <-done:
 			return
 		}
+	}
+}
+
+// sortAgg applies the TUI sort key to grouped rows. Groups have no addresses
+// or protocol of their own, so keys 3–6 (the by-name sorts) order by the
+// group key; 1 sorts by packets; 0 and 2 keep aggregateStats' bytes order,
+// which is also bitrate order since every group shares one duration.
+func sortAgg(rows []aggEntry, idx int32) {
+	switch {
+	case idx == 1:
+		slices.SortStableFunc(rows, func(a, b aggEntry) int { return cmp.Compare(b.Packets, a.Packets) })
+	case idx >= 3:
+		slices.SortStableFunc(rows, func(a, b aggEntry) int { return strings.Compare(a.Key, b.Key) })
 	}
 }
 

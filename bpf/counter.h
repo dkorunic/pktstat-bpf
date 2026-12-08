@@ -87,6 +87,9 @@
 
 // L4 payload peek size; 12 covers QUIC version + HTTP/TLS 5-byte disambig.
 #define L7_PEEK_LEN 12
+// Shortest payload still sniffed: an 8-byte Postgres SSLRequest/GSSENCRequest.
+// A short peek can confirm a signature but never caches UNKNOWN (l7_store).
+#define L7_SHORT_PEEK_LEN 8
 
 #define likely(x) __builtin_expect(!!(x), 1)
 #define unlikely(x) __builtin_expect(!!(x), 0)
