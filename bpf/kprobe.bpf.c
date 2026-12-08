@@ -87,17 +87,19 @@ sniff_tcp_sendmsg(struct msghdr *msg, size_t size, const statkey *key) {
   l7_store(&fk, buf, peek, IPPROTO_TCP);
 }
 
-// Thread id → socket of an in-flight tcp_sendmsg, handed from the entry
-// probe to the return probe. LRU: a return the kretprobe misses (maxactive
-// exhausted) must not leak its slot.
+// Thread id → flow key of an in-flight tcp_sendmsg, built by the entry probe
+// for the return probe. The key, not the sock pointer: a stale pointer (from
+// a call whose entry was missed) could be dereferenced after the socket was
+// freed, while a stale key at worst credits bytes to that thread's previous
+// flow. LRU: a return the kretprobe misses must not leak its slot.
 struct {
   __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __uint(max_entries, 16384);
   __type(key, __u64);
-  __type(value, __u64);
+  __type(value, statkey);
 } tcp_send_inflight SEC(".maps");
 
-// Entry: remember the socket and sniff L7 from the user buffer, which is only
+// Entry: build the flow key and sniff L7 from the user buffer, which is only
 // readable here. Bytes are counted on return: `size` is what was asked for,
 // not what was queued — a non-blocking socket with a full send buffer
 // returns -EAGAIN, and counting `size` per retry overstated a 1.4 MB
@@ -112,9 +114,14 @@ int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
   if (!process_tcp(false, sk, &key, pid))
     return 0;
 
+  if (pid > 0) {
+    bpf_get_current_comm(&key.comm, sizeof(key.comm));
+  }
+  key.cgroupid = get_current_cgroup_id();
+  key.dir = DIR_OUT;
+
   __u64 tid = bpf_get_current_pid_tgid();
-  __u64 skp = (__u64)sk;
-  bpf_map_update_elem(&tcp_send_inflight, &tid, &skp, BPF_ANY);
+  bpf_map_update_elem(&tcp_send_inflight, &tid, &key, BPF_ANY);
 
   sniff_tcp_sendmsg(msg, size, &key);
 
@@ -125,41 +132,72 @@ int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
 SEC("kretprobe/tcp_sendmsg")
 int BPF_KRETPROBE(tcp_sendmsg_ret, int ret) {
   __u64 tid = bpf_get_current_pid_tgid();
-  __u64 *skp = bpf_map_lookup_elem(&tcp_send_inflight, &tid);
-  if (!skp) {
+  statkey *stashed = bpf_map_lookup_elem(&tcp_send_inflight, &tid);
+  if (!stashed) {
     return 0;
   }
 
-  struct sock *sk = (struct sock *)*skp;
+  // Copy before delete: the map value is freed with its slot.
+  statkey key = *stashed;
   bpf_map_delete_elem(&tcp_send_inflight, &tid);
 
-  if (ret <= 0) {
-    return 0;
+  if (ret > 0) {
+    update_val(&key, (size_t)ret);
   }
-
-  statkey key;
-  __builtin_memset(&key, 0, sizeof(key));
-
-  pid_t pid = tid >> 32;
-
-  if (!process_tcp(false, sk, &key, pid))
-    return 0;
-
-  if (pid > 0) {
-    bpf_get_current_comm(&key.comm, sizeof(key.comm));
-  }
-  key.cgroupid = get_current_cgroup_id();
-
-  key.dir = DIR_OUT;
-  update_val(&key, (size_t)ret);
 
   return 0;
 }
 
+// Socket → tcp_sock.copied_seq as of the previous tcp_cleanup_rbuf.
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 65536);
+  __type(key, __u64);
+  __type(value, __u32);
+} tcp_rcv_seq SEC(".maps");
+
+// Receive bytes are the advance of copied_seq since the last call, not the
+// `copied` argument: tcp_recvmsg calls this once per wait with the running
+// total (MSG_WAITALL across five 1000-byte segments counted 15000), and
+// MSG_PEEK passes bytes it never consumed. copied_seq moves only on real
+// consumption, so the delta is exact for every caller (recvmsg, read_sock,
+// splice). Capped at `copied` so a stale entry for a reused sk address can
+// never inflate a count; a socket seen for the first time uses `copied`.
 SEC("kprobe/tcp_cleanup_rbuf")
 int BPF_KPROBE(tcp_cleanup_rbuf, struct sock *sk, int copied) {
   if (unlikely(copied <= 0)) {
     return 0;
+  }
+
+  __u32 seq = BPF_CORE_READ((struct tcp_sock *)sk, copied_seq);
+  __u64 skp = (__u64)sk;
+  __u32 consumed = (__u32)copied;
+
+  __u32 *last = bpf_map_lookup_elem(&tcp_rcv_seq, &skp);
+  if (last) {
+    __u32 delta = seq - *last; // u32 wrap is the sequence-space wrap
+    *last = seq;
+    if (delta < consumed) {
+      consumed = delta;
+    }
+  } else {
+    // First sight: bound by what the socket has consumed since it opened
+    // (rcv_nxt - bytes_received is the first payload sequence number), so
+    // a leading MSG_PEEK — nothing consumed yet — counts nothing.
+    struct tcp_sock *tp = (struct tcp_sock *)sk;
+    if (bpf_core_field_exists(tp->bytes_received)) {
+      __u32 start =
+          BPF_CORE_READ(tp, rcv_nxt) - (__u32)BPF_CORE_READ(tp, bytes_received);
+      __u32 total = seq - start;
+      if (total < consumed) {
+        consumed = total;
+      }
+    }
+    bpf_map_update_elem(&tcp_rcv_seq, &skp, &seq, BPF_ANY);
+  }
+
+  if (consumed == 0) {
+    return 0; // MSG_PEEK, or a repeat call with nothing new
   }
 
   statkey key;
@@ -176,7 +214,7 @@ int BPF_KPROBE(tcp_cleanup_rbuf, struct sock *sk, int copied) {
   key.cgroupid = get_current_cgroup_id();
 
   key.dir = DIR_IN;
-  update_val(&key, copied);
+  update_val(&key, consumed);
 
   return 0;
 }

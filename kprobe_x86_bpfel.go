@@ -79,6 +79,7 @@ type kprobeStatvalue struct {
 const (
 	kprobeMapFlowAppProto      = "flow_app_proto"
 	kprobeMapPktCount          = "pkt_count"
+	kprobeMapTcpRcvSeq         = "tcp_rcv_seq"
 	kprobeMapTcpSendInflight   = "tcp_send_inflight"
 	kprobeMapTotalCount        = "total_count"
 	kprobeProgIcmpSend         = "__icmp_send"
@@ -173,6 +174,7 @@ type kprobeProgramSpecs struct {
 type kprobeMapSpecs struct {
 	FlowAppProto    *ebpf.MapSpec `ebpf:"flow_app_proto"`
 	PktCount        *ebpf.MapSpec `ebpf:"pkt_count"`
+	TcpRcvSeq       *ebpf.MapSpec `ebpf:"tcp_rcv_seq"`
 	TcpSendInflight *ebpf.MapSpec `ebpf:"tcp_send_inflight"`
 	TotalCount      *ebpf.MapSpec `ebpf:"total_count"`
 }
@@ -215,6 +217,7 @@ func (o *kprobeObjects) Close() error {
 type kprobeMaps struct {
 	FlowAppProto    *ebpf.Map `ebpf:"flow_app_proto"`
 	PktCount        *ebpf.Map `ebpf:"pkt_count"`
+	TcpRcvSeq       *ebpf.Map `ebpf:"tcp_rcv_seq"`
 	TcpSendInflight *ebpf.Map `ebpf:"tcp_send_inflight"`
 	TotalCount      *ebpf.Map `ebpf:"total_count"`
 }
@@ -223,6 +226,7 @@ func (m *kprobeMaps) Close() error {
 	return _KprobeClose(
 		m.FlowAppProto,
 		m.PktCount,
+		m.TcpRcvSeq,
 		m.TcpSendInflight,
 		m.TotalCount,
 	)

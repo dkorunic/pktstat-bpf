@@ -54,12 +54,12 @@ func startKProbes(hooks []kprobeHook, links []link.Link) []link.Link {
 	initialLen := len(links)
 
 	for _, kp := range hooks {
-		attach := link.Kprobe
 		if kp.ret {
-			attach = link.Kretprobe
+			l, err = attachKretprobe(kp)
+		} else {
+			l, err = link.Kprobe(kp.kprobe, kp.prog, nil)
 		}
 
-		l, err = attach(kp.kprobe, kp.prog, nil)
 		if err != nil {
 			log.Printf("Unable to attach %q KProbe (return: %v): %v", kp.kprobe, kp.ret, err)
 
@@ -76,6 +76,28 @@ func startKProbes(hooks []kprobeHook, links []link.Link) []link.Link {
 	log.Printf("Using KProbes mode w/ PID/comm tracking")
 
 	return links
+}
+
+// kretprobeMaxActive is the kernel's KRETPROBE_MAXACTIVE_MAX. The default,
+// about 2×CPUs, counts threads *inside* the function at once: a thread
+// blocked in tcp_sendmsg on a full send buffer holds its slot, and returns
+// beyond the limit are silently dropped — 64 blocked senders on 8 CPUs lost
+// 96 of 512 counted sends. Ceiling: more than 4096 threads blocked in one
+// call at once still miss; fexit has no such limit if that ever matters.
+const kretprobeMaxActive = 4096
+
+// attachKretprobe attaches with the raised maxactive, which the kernel only
+// accepts through the legacy tracefs interface. Without tracefs it falls
+// back to the default limit rather than losing the probe.
+func attachKretprobe(kp kprobeHook) (link.Link, error) { //nolint:ireturn // link.Kretprobe itself returns the interface
+	l, err := link.Kretprobe(kp.kprobe, kp.prog, &link.KprobeOptions{RetprobeMaxActive: kretprobeMaxActive})
+	if err == nil {
+		return l, nil
+	}
+
+	log.Printf("Unable to raise %q kretprobe maxactive (%v); concurrent blocked calls may go uncounted", kp.kprobe, err)
+
+	return link.Kretprobe(kp.kprobe, kp.prog, nil)
 }
 
 // startXDP attaches an eBPF XDP program to a network interface for packet counting.
