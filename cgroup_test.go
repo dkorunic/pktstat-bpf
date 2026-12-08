@@ -342,3 +342,28 @@ func TestCgroupCacheOvergrown(t *testing.T) { //nolint:paralleltest // mutates t
 		t.Errorf("not overgrown at %d entries, limit %d", len(cGroupCache), limit)
 	}
 }
+
+// TestCGroupToPathPre55ID covers kernels before 5.5, where the BPF side
+// reports a cgroup id as kernfs (generation << 32 | inode) but the walk keys
+// paths by the inode stat returns.
+func TestCGroupToPathPre55ID(t *testing.T) { //nolint:paralleltest // mutates the package-global cgroup cache
+	resetCgroupCacheState(t)
+
+	const (
+		ino   uint64 = 2401
+		bpfID        = 1<<32 | ino
+	)
+
+	cgroupInstall(map[uint64]string{ino: "/system.slice/ssh.service"})
+
+	if got, want := cGroupToPath(bpfID), "/system.slice/ssh.service"; got != want {
+		t.Errorf("cGroupToPath(%d) = %q, want %q", bpfID, got, want)
+	}
+
+	// From 5.5 a 64-bit stat reports the full id; an exact key must win.
+	cgroupInstall(map[uint64]string{ino: "/other", bpfID: "/exact"})
+
+	if got, want := cGroupToPath(bpfID), "/exact"; got != want {
+		t.Errorf("cGroupToPath(%d) = %q, want exact match %q", bpfID, got, want)
+	}
+}

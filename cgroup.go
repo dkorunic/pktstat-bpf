@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -115,6 +116,26 @@ func cgroupCacheOvergrown() bool {
 	return len(cGroupCache) > 2*cGroupWalkSize+cgroupGrowthSlack
 }
 
+// cachedPath looks id up in the cache, falling back to its low 32 bits.
+// Before 5.5 a cgroup id is kernfs (generation << 32 | inode) while stat
+// reports the inode alone, so walked entries are keyed without the
+// generation. From 5.5 a 64-bit stat returns the full id, so the exact key
+// hits; walked keys then always carry the generation, so the fallback cannot
+// match an unrelated cgroup. Caller holds cGroupCacheLock.
+func cachedPath(id uint64) (string, bool) {
+	if p, ok := cGroupCache[id]; ok {
+		return p, true
+	}
+
+	if id>>32 == 0 {
+		return "", false
+	}
+
+	p, ok := cGroupCache[id&math.MaxUint32]
+
+	return p, ok
+}
+
 // markCgroupUnknown records an unresolved id so the next lookup skips the
 // walk. Overflow drops the whole set rather than evicting one entry: this only
 // suppresses walks, so forgetting costs a walk, never correctness.
@@ -140,7 +161,7 @@ func cGroupToPath(id uint64) string {
 	}
 
 	cGroupCacheLock.RLock()
-	p, ok := cGroupCache[id]
+	p, ok := cachedPath(id)
 	_, unknown := cGroupUnknown[id]
 	cGroupCacheLock.RUnlock()
 
@@ -158,7 +179,7 @@ func cGroupToPath(id uint64) string {
 
 	// Re-check: another goroutine may have populated `id` while we waited.
 	cGroupCacheLock.RLock()
-	p, ok = cGroupCache[id]
+	p, ok = cachedPath(id)
 	hint := len(cGroupCache)
 	cGroupCacheLock.RUnlock()
 
@@ -186,7 +207,7 @@ func cGroupToPath(id uint64) string {
 	lastCgroupRefreshNano.Store(time.Now().UnixNano())
 
 	cGroupCacheLock.RLock()
-	p, ok = cGroupCache[id]
+	p, ok = cachedPath(id)
 	cGroupCacheLock.RUnlock()
 
 	if ok {
