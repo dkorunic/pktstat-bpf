@@ -13,7 +13,7 @@ At the end of execution, the program displays per-IP and per-protocol statistics
 
 The program consists of [eBPF code written in C](bpf/) and a pure-Go userland component that parses and displays final IP/port/protocol/bitrate statistics. The Go component uses the [cilium/ebpf](https://github.com/cilium/ebpf) library to load and run the eBPF program and to interact with the eBPF map.
 
-By default, the eBPF component uses **TC** (Traffic Control) eBPF hooks with TCX attaching, requiring at minimum Linux kernel **v6.6**, and collects both ingress and egress traffic statistics for TCP, UDP, ICMPv4, ICMPv6, ARP, IPSEC (ESP and AH), GRE, and OSPF. Every other Ethernet frame (LLDP, STP, PROFINET, MPLS, PPPoE, LACP, …) is counted too, as an `L2` row keyed by source/destination MAC and EtherType. It can also switch to the faster [XDP](https://github.com/xdp-project/xdp-tutorial) (eXpress Data Path) hook at the cost of **losing egress statistics**, since XDP operates only in the ingress path. XDP mode requires at minimum Linux kernel **v5.9** due to its program-to-interface attachment API. Some distributions (notably Red Hat Enterprise Linux) have backported XDP/TC patches, so the eBPF program may work on older kernels as well (see Requirements for details).
+By default, the eBPF component uses **TC** (Traffic Control) eBPF hooks with TCX attaching, requiring at minimum Linux kernel **v6.6**, and collects both ingress and egress traffic statistics for TCP, UDP, ICMPv4, ICMPv6, ARP, IPSEC (ESP and AH), GRE, and OSPF. Every other Ethernet frame (LLDP, STP, PROFINET, MPLS, PPPoE, LACP, …) is counted too, as an `L2` row keyed by source/destination MAC and EtherType. It can also switch to the faster [XDP](https://github.com/xdp-project/xdp-tutorial) (eXpress Data Path) hook at the cost of **losing egress statistics**, since XDP operates only in the ingress path. XDP mode requires at minimum Linux kernel **v5.9**, which added XDP links. Some distributions (notably Red Hat Enterprise Linux) have backported XDP/TC patches, so the eBPF program may work on older kernels as well (see Requirements for details).
 
 Alternatively, the tool can use **KProbes** to monitor TCP, UDP, ICMPv4, and ICMPv6 traffic across all containers, Kubernetes pods, NAT translations, and forwarded flows. In this mode, it also displays the process ID, process name, and cgroup path for traffic sent or delivered to a userspace application. KProbes operate closest to userspace and therefore have the highest overhead, but they provide uniquely useful process-level visibility. The hard dependency for KProbes is a [BTF-enabled](https://docs.ebpf.io/concepts/btf/) kernel. The program resolves kernel-level cgroup IDs to cgroup paths (under `/sys/fs/cgroup`) by scanning the cgroup filesystem and consuming kernel cgroup mkdir events via [dedicated eBPF code](bpf/cgroup.bpf.c).
 
@@ -132,7 +132,7 @@ The author has given several eBPF talks, available below along with the accompan
 
 ## Requirements
 
-The minimum requirement for the eBPF program is Linux kernel **4.10** with BTF enabled; on such older kernels, KProbes will likely be the only supported mode (e.g. RHEL/CentOS 8, Debian 10). From kernel **5.9** onwards (RHEL/CentOS 9, Debian 11, Ubuntu 20.04), XDP mode is supported. TC may work as early as **5.14** (RHEL/CentOS 9) if the distribution has backported TC eBPF patches. On all recent distributions (RHEL/CentOS 9, Debian 12, Ubuntu 24.04), all eBPF modes are fully supported.
+The eBPF programs need a kernel with BTF and at least Linux **5.2**: every mode keeps its load-time settings in read-only global variables (a `.rodata` map), which older kernels cannot create. Beyond that, each mode has its own floor, measured on real kernels (see [Tested kernels](#tested-kernels)): KProbes and drops from **5.4** (the oldest upstream kernel tested above the 5.2 floor), XDP from **5.9**, cgroup from **5.10** and TC from **6.6**. Enterprise kernels often backport these features: RHEL 8 (4.18) runs KProbes, drops and XDP, and RHEL 9 (5.14) and SUSE 15 SP6 (6.4) run every mode, including TC. On current distributions (Debian 13, Ubuntu 24.04 and later, RHEL 9/10) all modes work.
 
 Loading eBPF programs typically requires root privileges. Additionally, pointer arithmetic in the eBPF code causes the [eBPF verifier](https://docs.kernel.org/bpf/verifier.html) to reject non-root use explicitly. The kernel must have BTF enabled, and certain features require more recent kernels, as shown in the table below.
 
@@ -150,14 +150,49 @@ The following table maps capture modes to their requirements and expected perfor
 | --------------------------------------------------- | ------- | ------ | -------------- | ------------------------------------------ | --------------- | ----------------- |
 | Generic [PCAP](https://github.com/dkorunic/pktstat) | Yes     | Yes    | Low            | No                                         | Any             | No                |
 | [AF_PACKET](https://github.com/dkorunic/pktstat)    | Yes     | Yes    | Medium         | No                                         | v2.2            | No                |
-| KProbes                                             | Yes     | Yes    | Medium+        | **Yes** (command, process ID, cgroup path) | v4.10           | No                |
-| Cgroup (SKB)                                        | Yes     | Yes    | Medium+        | Partial (command, process ID)              | v4.10           | No                |
+| KProbes                                             | Yes     | Yes    | Medium+        | **Yes** (command, process ID, cgroup path) | v5.4            | No                |
+| Cgroup (SKB)                                        | Yes     | Yes    | Medium+        | Partial (command, process ID)              | v5.10           | No                |
 | TC (SchedACT)                                       | Yes     | Yes    | **High**       | No                                         | v6.6            | No                |
 | XDP Generic                                         | Yes     | **No** | **High**       | No                                         | v5.9            | No                |
 | XDP Native                                          | Yes     | **No** | **Very high**  | No                                         | v5.9            | No                |
 | XDP Offloaded                                       | Yes     | **No** | **Wire speed** | No                                         | v5.9            | **Yes**           |
 
 With SELinux enabled, kernels 5.6 through 5.13 (unless a distribution backported [the fix](https://github.com/torvalds/linux/commit/ff40e51043af63715ab413995ff46996ecf9583f)) write an audit record for every kernel-memory read an eBPF program makes. KProbes and drops modes make such reads for every packet, so on a busy host the audit backlog can grow until the OOM killer steps in ([pwru hit the same bug](https://github.com/cilium/pwru/blob/main/KNOWN_ISSUES.md)); `dmesg` then shows `audit: backlog limit exceeded`. Upgrade the kernel, or use TC, XDP or cgroup mode, which read packets directly.
+
+### Tested kernels
+
+The table below comes from [bpfcompat](https://github.com/Kernel-Guard/bpfcompat) v0.3.7 in command mode. Each row is a disposable QEMU/KVM guest booted from the distribution's own cloud image, with the real static `pktstat-bpf` binary (this commit, December 2026) shipped in. Each capture mode ran for two seconds, so a pass means that cilium/ebpf loaded every program and pktstat-bpf attached it, not just that libbpf accepted the object file. `KProbes+` is `--kprobes --resolve --nat --bpf-stats` with the `nf_nat` module loaded. XDP ran in generic mode, so the guest's only NIC kept its SSH session. Cgroup mode attached to the cgroup v2 root (`/sys/fs/cgroup`, or `/sys/fs/cgroup/unified` on hybrid hosts).
+
+| Distribution        | Kernel                      | TC  | XDP | KProbes | Cgroup | Drops | KProbes+ |
+| ------------------- | --------------------------- | --- | --- | ------- | ------ | ----- | -------- |
+| Ubuntu 16.04        | 4.4.0-210-generic           | ✗¹  | ✗¹  | ✗¹      | ✗¹     | ✗¹    | ✗¹       |
+| Ubuntu 18.04        | 4.15.0-212-generic          | ✗¹  | ✗¹  | ✗¹      | ✗¹     | ✗¹    | ✗¹       |
+| Rocky Linux 8       | 4.18.0-553.el8_10           | ✗²  | ✓   | ✓       | ✗⁴     | ✓     | ✓        |
+| Ubuntu 20.04        | 5.4.0-216-generic           | ✗²  | ✗³  | ✓       | ✗⁶     | ✓     | ✓        |
+| Ubuntu 20.10        | 5.8.0-63-generic            | ✗²  | ✗³  | ✓       | ✗⁵     | ✓     | ✓        |
+| Debian 11           | 5.10.0-46-cloud             | ✗²  | ✓   | ✓       | ✓      | ✓     | ✓        |
+| Amazon Linux 2      | 5.10.260-259.1054.amzn2     | ✗²  | ✓   | ✓       | ✗⁴     | ✓     | ✓        |
+| Rocky Linux 9       | 5.14.0-741.22.1.el9_9       | ✓   | ✓   | ✓       | ✓      | ✓     | ✓        |
+| Ubuntu 22.04        | 5.15.0-186-generic          | ✗²  | ✓   | ✓       | ✓      | ✓     | ✓        |
+| Debian 12           | 6.1.0-57-cloud              | ✗²  | ✓   | ✓       | ✓      | ✓     | ✓        |
+| Amazon Linux 2023   | 6.1.176-223.369.amzn2023    | ✗²  | ✓   | ✓       | ✓      | ✓     | ✓        |
+| openSUSE Leap 15.6  | 6.4.0-150600.23.100-default | ✓   | ✓   | ✓       | ✓      | ✓     | ✓        |
+| Ubuntu 23.10        | 6.5.0-44-generic            | ✗²  | ✓   | ✓       | ✓      | ✓     | ✓        |
+| Ubuntu 24.04        | 6.8.0-147-generic           | ✓   | ✓   | ✓       | ✓      | ✓     | ✓        |
+| Ubuntu 24.10        | 6.11.0-29-generic           | ✓   | ✓   | ✓       | ✓      | ✓     | ✓        |
+| Debian 13           | 6.12.121+deb13-cloud        | ✓   | ✓   | ✓       | ✓      | ✓     | ✓        |
+| Rocky Linux 10      | 6.12.0-264.16.1.el10_3      | ✓   | ✓   | ✓       | ✓      | ✓     | ✓        |
+| Ubuntu 25.04        | 6.14.0-37-generic           | ✓   | ✓   | ✓       | ✓      | ✓     | ✓        |
+| Ubuntu 25.10        | 6.17.0-40-generic           | ✓   | ✓   | ✓       | ✓      | ✓     | ✓        |
+
+1. Nothing loads before 5.2: the programs' read-only globals need a `.rodata` map (`read- and write-only maps not supported (requires >= v5.2)`).
+2. TC attaches through TCX, which is upstream from 6.6 only (`tcx not supported`). RHEL 9 and SUSE 15 SP6 backport it.
+3. XDP attaches through a BPF link, which XDP has from 5.9 (`bpf_link not supported` on 5.4, `create link: invalid argument` on 5.8). RHEL 8 backports it.
+4. These hosts mount only cgroup v1, and cgroup mode attaches to a v2 hierarchy (`create link: bad file descriptor`). Mounting cgroup2 should help, but this was not tested.
+5. The `cgroup/sock_release` hook, which ends a socket's PID attribution, is upstream from 5.9.
+6. `bpf_get_current_task` is not available to `cgroup_skb` programs on 5.4.
+
+Other version-dependent features: `--bpf-stats` needs 5.8 (older kernels log a warning and run without it); drop reasons in `--drops` need 5.17 (older kernels count drops without a reason); `--nat` needs the `nf_nat` module and otherwise warns and runs without it. Oracle Linux 9 UEK7 (5.15) was in the matrix, but bpfcompat could not boot its profile.
 
 Lists of XDP-compatible drivers:
 

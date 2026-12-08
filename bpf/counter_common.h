@@ -662,6 +662,12 @@ detect_and_cache_l7(const pkt_ctx *pc, void *transport, void *data_end,
     return;
   }
 
+  // Restate l4_hdr_len's range (TCP doff*4 <= 60, UDP 8) after the map
+  // lookup: verifiers before ~5.10 forget the bounds of a register spilled
+  // across a helper call, then refuse the packet-pointer sum below.
+  barrier_var(l4_hdr_len);
+  l4_hdr_len &= 0x3f;
+
   bool full = l4_len >= l4_hdr_len + L7_PEEK_LEN;
   void *payload = transport + l4_hdr_len;
   __u8 buf[L7_PEEK_LEN] = {};
@@ -1320,15 +1326,39 @@ tc_process_packet(struct __sk_buff *skb, __u8 dir) {
   process_eth(&pc, data_end, skb->len, dir);
 }
 
+// xdp_md_uapi mirrors the UAPI struct xdp_md (declared after vmlinux.h,
+// so it carries no preserve_access_index and gets no CO-RE relocations).
+struct xdp_md_uapi {
+  __u32 data;
+  __u32 data_end;
+  __u32 data_meta;
+  __u32 ingress_ifindex;
+};
+
 static inline __attribute__((always_inline)) void
 xdp_process_packet(struct xdp_md *xdp) {
+  // The context through a plain struct: vmlinux.h tags every struct for
+  // CO-RE, which would relocate these reads against the kernel's own
+  // struct xdp_md, and 5.4's BTF has none, so the loader poisoned them.
+  // Context offsets are fixed UAPI; the verifier rewrites them itself.
+  const struct xdp_md_uapi *x = (const struct xdp_md_uapi *)xdp;
   pkt_ctx pc = {.ctx = xdp,
                 .skb = NULL,
-                .data = (void *)(long)xdp->data,
-                .netns = xdp->ingress_ifindex};
-  void *data_end = (void *)(long)xdp->data_end;
+                .data = (void *)(long)x->data,
+                .netns = x->ingress_ifindex};
+  void *data_end = (void *)(long)x->data_end;
 
-  process_eth(&pc, data_end, bpf_xdp_get_buff_len(xdp), DIR_IN);
+  // bpf_xdp_get_buff_len (5.18) counts the fragments of a multi-buffer
+  // frame too. Older kernels have no multi-buffer XDP, so the linear length
+  // is the whole frame there; CO-RE drops the call before the verifier sees
+  // it.
+  __u64 len = data_end - pc.data;
+  if (bpf_core_enum_value_exists(enum bpf_func_id,
+                                 BPF_FUNC_xdp_get_buff_len)) {
+    len = bpf_xdp_get_buff_len(xdp);
+  }
+
+  process_eth(&pc, data_end, len, DIR_IN);
 }
 
 static inline __attribute__((always_inline)) bool

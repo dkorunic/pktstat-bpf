@@ -113,15 +113,17 @@ pktstat-bpf is a Linux eBPF packet statistics tool with two layers:
 
 ## Capture Modes
 
+Floors below were measured with bpfcompat (README "Tested kernels"); nothing loads before 5.2 because the `volatile const` globals need a `.rodata` map. Re-run the matrix after BPF changes: ded949 has bpfcompat, see `/root/tmp/compat/launch.sh` there.
+
 Five mutually-exclusive modes selected at runtime:
 
 | Flag | Mode | Kernel req |
 |------|------|-----------|
 | *(default)* | TC (TCX ingress + egress) | ≥6.6 |
-| `--xdp` | XDP (ingress only, no egress stats) | ≥5.9 |
-| `--kprobes` | KProbes + PID/CGroup tracking | ≥4.10 + BTF |
-| `--cgroup <path>` | CGroup SKB + PID tracking | ≥4.10 + BTF |
-| `--drops` | `skb:kfree_skb` drops per flow + reason | reasons ≥5.17 |
+| `--xdp` | XDP (ingress only, no egress stats) | ≥5.9 (XDP bpf_link; `bpf_xdp_get_buff_len` is CO-RE-guarded) |
+| `--kprobes` | KProbes + PID/CGroup tracking | ≥5.4 + BTF |
+| `--cgroup <path>` | CGroup SKB + PID tracking | ≥5.10 + BTF, cgroup v2 |
+| `--drops` | `skb:kfree_skb` drops per flow + reason | ≥5.4; reasons ≥5.17 |
 
 Notable runtime knobs: `--iface a,b` (multiple TC/XDP interfaces), `--xdp_mode {auto,generic,native,offload}`, `--max-entries N` (overrides BPF map size), `--no-arp` (skips ARP dispatch in TC/XDP), `--aggregate` / `-a` and `--aggregate-by KEY` (totals instead of per-flow rows), `--exit-over BITRATE` / `--exit-over-pps RATE` (threshold check via exit status), `--host/--port/--proto` (userland filters), `--top N`, `--interval D` (periodic delta reports), `--tui` / `-g` (interactive), `--json`, `--timeout`, `--refresh`.
 

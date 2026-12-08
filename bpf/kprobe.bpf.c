@@ -57,6 +57,18 @@ struct {
   __type(value, struct dns_copy);
 } dns_scratch SEC(".maps");
 
+_Static_assert((TLS_HELLO_MAX & (TLS_HELLO_MAX - 1)) == 0,
+               "copy_len_bound masks with TLS_HELLO_MAX - 1");
+
+// copy_len_bound restates a length already clamped below TLS_HELLO_MAX as
+// a mask, the one bound every verifier tracks: 5.4-5.8 lose the clamp's
+// compare and then reject the dns_copy read as unbounded. The barrier keeps
+// clang from dropping the AND as redundant.
+static inline __attribute__((always_inline)) __u32 copy_len_bound(__u32 len) {
+  barrier_var(len);
+  return len & (TLS_HELLO_MAX - 1);
+}
+
 // Before 6.4 the iov_iter iovec pointer was named iov, not __iov.
 struct iov_iter___pre64 {
   const struct iovec *iov;
@@ -137,7 +149,8 @@ sniff_tcp_sendmsg(void *ctx, struct msghdr *msg, size_t size,
   if (!c) {
     return;
   }
-  __u32 len = seg > TLS_HELLO_MAX ? TLS_HELLO_MAX : (__u32)seg;
+  __u32 len = seg > TLS_HELLO_MAX - 1 ? TLS_HELLO_MAX - 1 : (__u32)seg;
+  len = copy_len_bound(len);
   if (len < L7_PEEK_LEN || bpf_probe_read_user(c->msg, len, base + off) != 0) {
     return;
   }
@@ -203,6 +216,7 @@ dns_track_skb(void *ctx, struct sk_buff *skb, const statkey *key) {
   if (len > DNS_MSG_MAX) {
     len = DNS_MSG_MAX;
   }
+  len = copy_len_bound(len);
   if (len < DNS_HDR_LEN ||
       bpf_probe_read_kernel(c->msg, len, head + off) != 0) {
     return;
