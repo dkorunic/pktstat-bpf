@@ -6,8 +6,12 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/cilium/ebpf"
 )
 
 func TestFormatMetricsTotalsOnly(t *testing.T) {
@@ -51,5 +55,74 @@ func TestFormatMetricsGroups(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
+	}
+}
+
+func TestTrackPrograms(t *testing.T) { //nolint:paralleltest // sets the package-level ownProgs
+	saved := ownProgs
+
+	t.Cleanup(func() { ownProgs = saved })
+
+	ownProgs = nil
+
+	type progs struct {
+		A *ebpf.Program `ebpf:"tc_ingress"`
+		B *ebpf.Program `ebpf:"tc_egress"`
+		C *ebpf.Program `ebpf:"unused"`
+	}
+
+	type objs struct {
+		progs
+
+		M *ebpf.Map `ebpf:"pkt_count"`
+	}
+
+	trackPrograms(&objs{progs: progs{A: &ebpf.Program{}, B: &ebpf.Program{}}}) //nolint:modernize // the embedding is the point
+
+	names := make([]string, 0, len(ownProgs))
+	for _, p := range ownProgs {
+		names = append(names, p.name)
+	}
+
+	if !slices.Equal(names, []string{tcProgTcIngress, "tc_egress"}) {
+		t.Errorf("tracked %v", names)
+	}
+}
+
+func TestFormatProgStats(t *testing.T) {
+	t.Parallel()
+
+	if got := formatProgStats(nil); got != "" {
+		t.Errorf("no stats rendered %q", got)
+	}
+
+	got := formatProgStats([]progStat{{name: "tc_ingress", runs: 4, runtime: 1500 * time.Microsecond}})
+	for _, want := range []string{
+		`pktstat_bpf_prog_runs_total{prog="tc_ingress"} 4`,
+		`pktstat_bpf_prog_run_seconds_total{prog="tc_ingress"} 0.0015`,
+	} {
+		if !strings.Contains(got, want+"\n") {
+			t.Errorf("missing %q in\n%s", want, got)
+		}
+	}
+}
+
+func TestFormatNamesLost(t *testing.T) { //nolint:paralleltest // sets the package-level resolving
+	saved := resolving
+
+	t.Cleanup(func() { resolving = saved; namesLost.Store(0) })
+
+	resolving = false
+
+	if got := formatNamesLost(); got != "" {
+		t.Errorf("without --resolve: %q", got)
+	}
+
+	resolving = true
+
+	namesLost.Store(3)
+
+	if got := formatNamesLost(); !strings.Contains(got, "pktstat_resolve_events_lost_total 3\n") {
+		t.Errorf("got %q", got)
 	}
 }

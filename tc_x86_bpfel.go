@@ -74,6 +74,33 @@ type tcFlowkey struct {
 	Pad     [3]uint8
 }
 
+type tcFragkey struct {
+	_     structs.HostLayout
+	Srcip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Dstip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Id    uint32
+	Proto uint8
+	Pad   [3]uint8
+}
+
+type tcFragports struct {
+	_       structs.HostLayout
+	SrcPort uint16
+	DstPort uint16
+}
+
 type tcStatkey struct {
 	_     structs.HostLayout
 	Srcip struct {
@@ -106,17 +133,21 @@ type tcStatvalue struct {
 	Packets  uint64
 	Bytes    uint64
 	TcpFlags uint8
-	Pad      [7]uint8
+	Pad      [3]uint8
+	LastSeen uint32
 }
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	tcMapDnsEvents      = "dns_events"
 	tcMapDnsPending     = "dns_pending"
 	tcMapFlowAppProto   = "flow_app_proto"
 	tcMapFlowDns        = "flow_dns"
+	tcMapFlowFirst      = "flow_first"
 	tcMapFlowRtt        = "flow_rtt"
+	tcMapFragPorts      = "frag_ports"
 	tcMapPktCount       = "pkt_count"
 	tcMapTotalCount     = "total_count"
 	tcProgTcEgress      = "tc_egress"
@@ -134,6 +165,7 @@ const (
 	tcVarFilterPortsOn  = "filter_ports_on"
 	tcVarFilterProtos   = "filter_protos"
 	tcVarFilterProtosOn = "filter_protos_on"
+	tcVarResolveEnabled = "resolve_enabled"
 )
 
 // loadTc returns the embedded CollectionSpec for tc.
@@ -186,10 +218,13 @@ type tcProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type tcMapSpecs struct {
+	DnsEvents    *ebpf.MapSpec `ebpf:"dns_events"`
 	DnsPending   *ebpf.MapSpec `ebpf:"dns_pending"`
 	FlowAppProto *ebpf.MapSpec `ebpf:"flow_app_proto"`
 	FlowDns      *ebpf.MapSpec `ebpf:"flow_dns"`
+	FlowFirst    *ebpf.MapSpec `ebpf:"flow_first"`
 	FlowRtt      *ebpf.MapSpec `ebpf:"flow_rtt"`
+	FragPorts    *ebpf.MapSpec `ebpf:"frag_ports"`
 	PktCount     *ebpf.MapSpec `ebpf:"pkt_count"`
 	TotalCount   *ebpf.MapSpec `ebpf:"total_count"`
 }
@@ -211,6 +246,7 @@ type tcVariableSpecs struct {
 	FilterPortsOn  *ebpf.VariableSpec `ebpf:"filter_ports_on"`
 	FilterProtos   *ebpf.VariableSpec `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.VariableSpec `ebpf:"filter_protos_on"`
+	ResolveEnabled *ebpf.VariableSpec `ebpf:"resolve_enabled"`
 }
 
 // tcObjects contains all objects after they have been loaded into the kernel.
@@ -233,20 +269,26 @@ func (o *tcObjects) Close() error {
 //
 // It can be passed to loadTcObjects or ebpf.CollectionSpec.LoadAndAssign.
 type tcMaps struct {
+	DnsEvents    *ebpf.Map `ebpf:"dns_events"`
 	DnsPending   *ebpf.Map `ebpf:"dns_pending"`
 	FlowAppProto *ebpf.Map `ebpf:"flow_app_proto"`
 	FlowDns      *ebpf.Map `ebpf:"flow_dns"`
+	FlowFirst    *ebpf.Map `ebpf:"flow_first"`
 	FlowRtt      *ebpf.Map `ebpf:"flow_rtt"`
+	FragPorts    *ebpf.Map `ebpf:"frag_ports"`
 	PktCount     *ebpf.Map `ebpf:"pkt_count"`
 	TotalCount   *ebpf.Map `ebpf:"total_count"`
 }
 
 func (m *tcMaps) Close() error {
 	return _TcClose(
+		m.DnsEvents,
 		m.DnsPending,
 		m.FlowAppProto,
 		m.FlowDns,
+		m.FlowFirst,
 		m.FlowRtt,
+		m.FragPorts,
 		m.PktCount,
 		m.TotalCount,
 	)
@@ -269,6 +311,7 @@ type tcVariables struct {
 	FilterPortsOn  *ebpf.Variable `ebpf:"filter_ports_on"`
 	FilterProtos   *ebpf.Variable `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.Variable `ebpf:"filter_protos_on"`
+	ResolveEnabled *ebpf.Variable `ebpf:"resolve_enabled"`
 }
 
 // tcPrograms contains all programs after they have been loaded into the kernel.

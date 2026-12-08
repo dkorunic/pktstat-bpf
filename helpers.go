@@ -155,6 +155,24 @@ func etherTypeName(t uint16) string {
 	return "0x" + strconv.FormatUint(uint64(t), 16)
 }
 
+// connFailNames mirror CONN_FAIL_* in bpf/kprobe.bpf.c.
+var connFailNames = map[uint8]string{
+	1: "refused",
+	2: "reset",
+	3: "timeout",
+	4: "host-unreachable",
+	5: "net-unreachable",
+	6: "aborted", // closed by the application while connecting
+}
+
+func connFailName(r uint8) string {
+	if s, ok := connFailNames[r]; ok {
+		return s
+	}
+
+	return "other"
+}
+
 // ethPLLC is the L2-row EtherType slot for 802.3/LLC frames (ETH_P_802_2);
 // their DSAP sits in the dst_port slot.
 const ethPLLC = 0x0004

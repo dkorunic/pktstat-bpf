@@ -20,6 +20,12 @@ type statEntry struct {
 	// omitted otherwise.
 	Time time.Time `json:"time,omitzero"`
 
+	// When the flow's pkt_count entry was created and last counted, to the
+	// second (zero when unknown). FlowBitrate is Bytes over that active
+	// span (at least 1 s), unlike Bitrate, which spreads them over the run.
+	FirstSeen time.Time `json:"firstSeen,omitzero"`
+	LastSeen  time.Time `json:"lastSeen,omitzero"`
+
 	// The flow's other side of a NAT (--nat): post-translation addresses
 	// for a pre-NAT row, pre-translation ones for a post-NAT row.
 	NatSrcIP netip.Addr `json:"natSrcIp,omitzero"`
@@ -36,6 +42,20 @@ type statEntry struct {
 	SrcMAC string `json:"srcMac,omitempty"`
 	DstMAC string `json:"dstMac,omitempty"`
 
+	// Names from DNS answers seen on the wire (--resolve).
+	SrcHost string `json:"srcHost,omitempty"`
+	DstHost string `json:"dstHost,omitempty"`
+
+	// ConnFail is why the TCP connection failed or was reset (KProbes).
+	ConnFail string `json:"connFail,omitempty"`
+
+	// Role is what the source end is: "client" or "server" (TCP/UDP). From
+	// the TCP handshake in KProbes mode, else by which port is ephemeral.
+	Role string `json:"role,omitempty"`
+
+	// Iface is the interface a TC/XDP row was counted on.
+	Iface string `json:"iface,omitempty"`
+
 	// NetnsName is the /run/netns name of Netns, when it has one.
 	NetnsName string `json:"netnsName,omitempty"`
 
@@ -46,6 +66,7 @@ type statEntry struct {
 	Bytes        uint64  `json:"bytes"`
 	Packets      uint64  `json:"packets"`
 	Bitrate      float64 `json:"bitrate"`
+	FlowBitrate  float64 `json:"flowBitrate,omitempty"`
 	DNSLatencyUs uint64  `json:"dnsLatencyUs,omitempty"`
 
 	// cgroupID is the raw id behind CGroup. Flow identity across snapshots
@@ -57,6 +78,9 @@ type statEntry struct {
 	// SRTTUs is the flow's smoothed TCP RTT in microseconds, as last seen
 	// by the kernel (TCP in KProbes, TC and cgroup modes; 0 = no sample).
 	SRTTUs uint32 `json:"srttUs,omitempty"`
+	// IdleSec is the seconds since LastSeen; JSON renders it only when
+	// LastSeen is known (MarshalJSON).
+	IdleSec uint32 `json:"-"`
 
 	DNSResponses uint32 `json:"dnsResponses,omitempty"`
 	DNSErrors    uint32 `json:"dnsErrors,omitempty"`

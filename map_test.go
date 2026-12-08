@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/netip"
 	"testing"
+	"time"
 )
 
 // mkTcStatkey is a test helper that builds a tcStatkey from human-readable
@@ -516,5 +517,182 @@ func TestAddStatsL2(t *testing.T) {
 
 	if e.SrcIP.IsValid() || e.DstIP.IsValid() {
 		t.Errorf("L2 row has IPs %v -> %v, want none", e.SrcIP, e.DstIP)
+	}
+}
+
+func TestConnFailJoinAndOrphanRows(t *testing.T) { //nolint:paralleltest // sets the package-level connFailSnap
+	local, remote := netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("198.51.100.1")
+
+	saved := connFailSnap.m
+	t.Cleanup(func() { connFailSnap.m = saved; clear(connFailHit) })
+
+	clear(connFailHit)
+
+	connFailSnap.m = map[tcFlowkey]kprobeConnfail{
+		mkTcFlowkey(local, remote, 40000, 443, 6): {Reason: 2, Dir: 2}, // reset, has packets
+		mkTcFlowkey(local, remote, 40001, 443, 6): {Reason: 1, Dir: 2}, // refused, never counted
+	}
+
+	// A receive row (remote → local) joins through the reverse key.
+	rows := addStats(nil, mkTcStatkey(remote, local, 443, 40000, 6), tcStatvalue{Packets: 3, Bytes: 300}, nil, 1.0)
+	if rows[0].ConnFail != "reset" {
+		t.Errorf("joined row connFail = %q, want reset", rows[0].ConnFail)
+	}
+
+	rows = appendConnFails(rows)
+	if len(rows) != 2 {
+		t.Fatalf("got %d rows, want the counted one plus one for the refused connect", len(rows))
+	}
+
+	if o := rows[1]; o.ConnFail != "refused" || o.SrcPort != 40001 || o.Dir != dirToString(2) || o.Packets != 0 {
+		t.Errorf("orphan row = %+v", o)
+	}
+}
+
+func TestFlowRole(t *testing.T) { //nolint:paralleltest // sets the package-level roleSnap
+	local, remote := netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("198.51.100.1")
+
+	saved := roleSnap.m
+
+	t.Cleanup(func() { roleSnap.m = saved })
+
+	// Handshake roles, keyed local → remote; ports chosen to contradict
+	// the heuristic, so a hit is visibly preferred over it.
+	connected := mkTcFlowkey(local, remote, 443, 50000, protoTCPNum)
+	accepted := mkTcFlowkey(local, remote, 50001, 443, protoTCPNum)
+	roleSnap.m = map[tcFlowkey]uint8{connected: bpfRoleClient, accepted: bpfRoleServer}
+
+	cases := []struct {
+		name string
+		fk   tcFlowkey
+		want string
+	}{
+		{"we connected, send row", connected, roleClient},
+		{"we connected, receive row", reverseFlowkey(connected), roleServer},
+		{"we accepted, send row", accepted, roleServer},
+		{"we accepted, receive row", reverseFlowkey(accepted), roleClient},
+		{"ephemeral source", mkTcFlowkey(local, remote, 40000, 22, protoTCPNum), roleClient},
+		{"ephemeral destination", mkTcFlowkey(local, remote, 53, 41000, protoUDPNum), roleServer},
+		{"windows client port", mkTcFlowkey(remote, local, 63000, 8080, protoTCPNum), roleClient},
+		{"both ephemeral", mkTcFlowkey(local, remote, 40000, 40001, protoTCPNum), ""},
+		{"neither ephemeral", mkTcFlowkey(local, remote, 22, 443, protoTCPNum), ""},
+		{"not TCP/UDP", mkTcFlowkey(local, remote, 40000, 22, 1), ""},
+	}
+
+	for _, c := range cases {
+		if got := flowRole(c.fk, reverseFlowkey(c.fk)); got != c.want {
+			t.Errorf("%s: role %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestFlowClockStamp(t *testing.T) {
+	t.Parallel()
+
+	wall := time.Date(2026, 12, 8, 12, 0, 0, 500_000_000, time.UTC)
+	c := flowClock{wall: wall, mono: 1000*time.Second + 500*time.Millisecond}
+
+	e := statEntry{Bytes: 1000}
+	c.stamp(&e, 990, 995)
+
+	if want := wall.Add(-10 * time.Second).Truncate(time.Second); !e.FirstSeen.Equal(want) {
+		t.Errorf("FirstSeen %v, want %v", e.FirstSeen, want)
+	}
+
+	if want := wall.Add(-5 * time.Second).Truncate(time.Second); !e.LastSeen.Equal(want) {
+		t.Errorf("LastSeen %v, want %v", e.LastSeen, want)
+	}
+
+	if e.IdleSec != 5 || e.FlowBitrate != 8*1000/5 {
+		t.Errorf("IdleSec %d FlowBitrate %v", e.IdleSec, e.FlowBitrate)
+	}
+
+	// One active second at most: floored at 1 s, never divided by zero.
+	e = statEntry{Bytes: 10}
+	c.stamp(&e, 1000, 1000)
+
+	if e.FlowBitrate != 80 || e.IdleSec != 0 {
+		t.Errorf("same-second flow: FlowBitrate %v IdleSec %d", e.FlowBitrate, e.IdleSec)
+	}
+
+	// Counted after the clock was read: now, not the future.
+	e = statEntry{}
+	c.stamp(&e, 0, 1001)
+
+	if e.LastSeen.After(wall) || e.IdleSec != 0 || !e.FirstSeen.IsZero() || e.FlowBitrate != 0 {
+		t.Errorf("future last-seen: %+v", e)
+	}
+
+	// Unknown clock or last-seen leaves the row untouched.
+	e = statEntry{}
+	flowClock{}.stamp(&e, 1, 2)
+	c.stamp(&e, 1, 0)
+
+	if !e.LastSeen.IsZero() || !e.FirstSeen.IsZero() {
+		t.Errorf("stamped without a clock: %+v", e)
+	}
+}
+
+func TestSumPerCPUValueMaxLastSeen(t *testing.T) {
+	t.Parallel()
+
+	got := sumPerCPUValue([]tcStatvalue{{LastSeen: 7}, {LastSeen: 0}, {LastSeen: 9}, {LastSeen: 3}})
+	if got.LastSeen != 9 {
+		t.Errorf("LastSeen %d, want 9", got.LastSeen)
+	}
+}
+
+func TestInferRoles(t *testing.T) {
+	t.Parallel()
+
+	srv, c1, c2 := netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("10.0.0.3")
+	row := func(src, dst netip.Addr, sp, dp uint16, role string) statEntry {
+		return statEntry{SrcIP: src, DstIP: dst, SrcPort: sp, DstPort: dp, Proto: protoTCP, Role: role}
+	}
+
+	stats := []statEntry{
+		row(c1, srv, 5000, 8443, ""),
+		row(srv, c1, 8443, 5000, ""),
+		row(c2, srv, 6000, 8443, ""),
+		row(c2, srv, 7000, 9000, "server"), // already decided: kept
+		row(c1, c2, 7100, 7200, ""),        // one flow, no fan-in: unknown
+	}
+	inferRoles(stats)
+
+	for i, want := range []string{roleClient, roleServer, roleClient, roleServer, ""} {
+		if stats[i].Role != want {
+			t.Errorf("row %d: role %q, want %q", i, stats[i].Role, want)
+		}
+	}
+}
+
+func TestAddStatsIface(t *testing.T) { //nolint:paralleltest // sets the package-level ifaceNames
+	saved := ifaceNames
+
+	t.Cleanup(func() { ifaceNames = saved })
+
+	var key tcStatkey
+
+	key.Proto = protoTCPNum
+	key.Netns = 7 // TC/XDP: the interface index
+
+	const name = "eth1"
+
+	ifaceNames = map[uint32]string{7: name}
+
+	if e := addStats(nil, key, tcStatvalue{Packets: 1}, nil, 1)[0]; e.Iface != name || e.Netns != 0 {
+		t.Errorf("iface %q netns %d, want %s and 0", e.Iface, e.Netns, name)
+	}
+
+	key.Netns = 9 // not one of ours: the number
+
+	if e := addStats(nil, key, tcStatvalue{Packets: 1}, nil, 1)[0]; e.Iface != "9" {
+		t.Errorf("unknown ifindex named %q", e.Iface)
+	}
+
+	ifaceNames = nil // other modes: the slot is a namespace
+
+	if e := addStats(nil, key, tcStatvalue{Packets: 1}, nil, 1)[0]; e.Iface != "" || e.Netns != 9 {
+		t.Errorf("non-TC row: iface %q netns %d", e.Iface, e.Netns)
 	}
 }

@@ -42,6 +42,21 @@ attribute_sender(struct sk_buff *skb, statkey *key) {
   key->cgroupid = get_current_cgroup_id();
 }
 
+// --resolve scratch: a kprobe context carries no packet to append, so the
+// message (a DNS answer or a TLS ClientHello) is copied here first (too big
+// for the 512-byte BPF stack).
+struct dns_copy {
+  dns_event ev;
+  __u8 msg[TLS_HELLO_MAX];
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct dns_copy);
+} dns_scratch SEC(".maps");
+
 // Before 6.4 the iov_iter iovec pointer was named iov, not __iov.
 struct iov_iter___pre64 {
   const struct iovec *iov;
@@ -58,7 +73,8 @@ struct iov_iter___pre64 {
 // key comes from process_tcp(false, ...): src = local, the same orientation
 // as the ip_local_out packet header, so both paths share one flowkey.
 static __attribute__((noinline)) void
-sniff_tcp_sendmsg(struct msghdr *msg, size_t size, const statkey *key) {
+sniff_tcp_sendmsg(void *ctx, struct msghdr *msg, size_t size,
+                  const statkey *key) {
   if (size < L7_SHORT_PEEK_LEN ||
       !bpf_core_field_exists(msg->msg_iter.iter_type)) {
     return;
@@ -110,7 +126,27 @@ sniff_tcp_sendmsg(struct msghdr *msg, size_t size, const statkey *key) {
     return;
   }
 
-  l7_store(&fk, buf, peek, IPPROTO_TCP);
+  if (!l7_store(&fk, buf, peek, IPPROTO_TCP)) {
+    return;
+  }
+
+  // --resolve: copy the ClientHello out for its SNI; key is src = local, so
+  // dstip is the server.
+  __u32 zero = 0;
+  struct dns_copy *c = bpf_map_lookup_elem(&dns_scratch, &zero);
+  if (!c) {
+    return;
+  }
+  __u32 len = seg > TLS_HELLO_MAX ? TLS_HELLO_MAX : (__u32)seg;
+  if (len < L7_PEEK_LEN || bpf_probe_read_user(c->msg, len, base + off) != 0) {
+    return;
+  }
+  c->ev.off = 0;
+  c->ev.len = (__u16)len;
+  c->ev.kind = NAME_EV_TLS;
+  c->ev.addr = key->dstip;
+  bpf_perf_event_output(ctx, &dns_events, BPF_F_CURRENT_CPU, c,
+                        sizeof(c->ev) + len);
 }
 
 // Thread id → flow key of an in-flight tcp_sendmsg, built by the entry probe
@@ -134,10 +170,12 @@ record_srtt(struct sock *sk, const statkey *key) {
   rtt_store(key, BPF_CORE_READ((struct tcp_sock *)sk, srtt_us) >> 3);
 }
 
-// dns_track_skb feeds a UDP port-53 datagram's header to dns_track. Linear
-// data only, as in detect_and_cache_l7_skb.
+
+// dns_track_skb feeds a UDP port-53 datagram's header to dns_track, and
+// under --resolve its message to dns_events. Linear data only, as in
+// detect_and_cache_l7_skb.
 static inline __attribute__((always_inline)) void
-dns_track_skb(struct sk_buff *skb, const statkey *key) {
+dns_track_skb(void *ctx, struct sk_buff *skb, const statkey *key) {
   if (key->src_port != DNS_PORT && key->dst_port != DNS_PORT) {
     return;
   }
@@ -152,6 +190,29 @@ dns_track_skb(struct sk_buff *skb, const statkey *key) {
   }
 
   dns_track(key, hdr);
+
+  if (!dns_has_answers(key, hdr)) {
+    return;
+  }
+  __u32 zero = 0;
+  struct dns_copy *c = bpf_map_lookup_elem(&dns_scratch, &zero);
+  if (!c) {
+    return;
+  }
+  __u32 len = (__u32)BPF_CORE_READ(skb, tail) - off;
+  if (len > DNS_MSG_MAX) {
+    len = DNS_MSG_MAX;
+  }
+  if (len < DNS_HDR_LEN ||
+      bpf_probe_read_kernel(c->msg, len, head + off) != 0) {
+    return;
+  }
+  c->ev.off = 0;
+  c->ev.len = (__u16)len;
+  c->ev.kind = NAME_EV_DNS;
+  __builtin_memset(&c->ev.addr, 0, sizeof(c->ev.addr));
+  bpf_perf_event_output(ctx, &dns_events, BPF_F_CURRENT_CPU, c,
+                        sizeof(c->ev) + len);
 }
 
 // Entry: build the flow key and sniff L7 from the user buffer, which is only
@@ -179,7 +240,7 @@ int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
   __u64 tid = bpf_get_current_pid_tgid();
   bpf_map_update_elem(&tcp_send_inflight, &tid, &key, BPF_ANY);
 
-  sniff_tcp_sendmsg(msg, size, &key);
+  sniff_tcp_sendmsg(ctx, msg, size, &key);
   record_srtt(sk, &key);
 
   return 0;
@@ -307,7 +368,7 @@ int BPF_KPROBE(ip_send_skb, struct net *net, struct sk_buff *skb) {
   __u16 th_off = BPF_CORE_READ(skb, transport_header);
   detect_and_cache_l7_skb(skb, (__u32)th_off + (__u32)sizeof(struct udphdr),
                           &key);
-  dns_track_skb(skb, &key);
+  dns_track_skb(ctx, skb, &key);
 
   return 0;
 }
@@ -341,7 +402,7 @@ int BPF_KPROBE(ip6_send_skb, struct sk_buff *skb) {
   __u16 th_off = BPF_CORE_READ(skb, transport_header);
   detect_and_cache_l7_skb(skb, (__u32)th_off + (__u32)sizeof(struct udphdr),
                           &key);
-  dns_track_skb(skb, &key);
+  dns_track_skb(ctx, skb, &key);
 
   return 0;
 }
@@ -373,7 +434,7 @@ int BPF_KPROBE(skb_consume_udp, struct sock *sk, struct sk_buff *skb, int len) {
   __u16 th_off = BPF_CORE_READ(skb, transport_header);
   detect_and_cache_l7_skb(skb, (__u32)th_off + (__u32)sizeof(struct udphdr),
                           &key);
-  dns_track_skb(skb, &key);
+  dns_track_skb(ctx, skb, &key);
 
   return 0;
 }
@@ -601,6 +662,148 @@ int BPF_KPROBE(tcp_retransmit_skb, struct sock *sk, struct sk_buff *skb) {
   key.dir = DIR_OUT;
   update_val(&key, skb_len);
 
+  return 0;
+}
+
+// Failed and reset TCP connections, from the socket state machine: a close
+// from anything but an orderly teardown, with the kernel's error on the
+// socket (or none, for a connect abandoned in SYN_SENT). Keyed local →
+// remote; Go joins it onto the flow's rows, or shows it as a row of its own
+// when no packet was counted (a refused or timed-out connect).
+#define ECONNRESET 104
+#define ENETUNREACH 101
+#define ETIMEDOUT 110
+#define ECONNREFUSED 111
+#define EHOSTUNREACH 113
+
+// Must match the connFail* constants in helpers.go.
+#define CONN_FAIL_REFUSED 1
+#define CONN_FAIL_RESET 2
+#define CONN_FAIL_TIMEOUT 3
+#define CONN_FAIL_HOST_UNREACH 4
+#define CONN_FAIL_NET_UNREACH 5
+#define CONN_FAIL_ABORTED 6 // closed during connect, no error
+#define CONN_FAIL_OTHER 255
+
+typedef struct connfail_t {
+  __u32 netns;
+  __u8 reason;
+  __u8 dir; // DIR_OUT: we connected; DIR_IN: we accepted
+  __u8 _pad[2];
+} connfail;
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, MAX_ENTRIES);
+  __type(key, flowkey);
+  __type(value, connfail);
+} conn_fail SEC(".maps");
+
+// flow_role: which end of a TCP connection opened it, keyed local → remote
+// and recorded on the handshake's ESTABLISHED transition: from SYN_SENT the
+// local end is the client, from SYN_RECV (an accepted child) the server.
+#define ROLE_CLIENT 1
+#define ROLE_SERVER 2
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, MAX_ENTRIES);
+  __type(key, flowkey);
+  __type(value, __u8);
+} flow_role SEC(".maps");
+
+static inline __attribute__((always_inline)) __u8 conn_fail_reason(int err) {
+  switch (err) {
+  case 0:
+    return CONN_FAIL_ABORTED;
+  case ECONNREFUSED:
+    return CONN_FAIL_REFUSED;
+  case ECONNRESET:
+    return CONN_FAIL_RESET;
+  case ETIMEDOUT:
+    return CONN_FAIL_TIMEOUT;
+  case EHOSTUNREACH:
+    return CONN_FAIL_HOST_UNREACH;
+  case ENETUNREACH:
+    return CONN_FAIL_NET_UNREACH;
+  default:
+    return CONN_FAIL_OTHER;
+  }
+}
+
+SEC("tracepoint/sock/inet_sock_set_state")
+int inet_sock_set_state(struct trace_event_raw_inet_sock_set_state *ctx) {
+  // The tracepoint is 4.16+; CO-RE folds the body away where it is missing,
+  // so the rest of KProbes mode still loads there.
+  if (!bpf_core_type_exists(struct trace_event_raw_inet_sock_set_state)) {
+    return 0;
+  }
+
+  if (ctx->protocol != IPPROTO_TCP) {
+    return 0;
+  }
+  int old = ctx->oldstate;
+  struct sock *sk = (struct sock *)ctx->skaddr;
+  int err = 0;
+  __u8 role = 0;
+
+  if (ctx->newstate == TCP_ESTABLISHED) {
+    if (old == TCP_SYN_SENT) {
+      role = ROLE_CLIENT;
+    } else if (old == TCP_SYN_RECV) {
+      role = ROLE_SERVER;
+    } else {
+      return 0;
+    }
+  } else if (ctx->newstate == TCP_CLOSE) {
+    if (old == TCP_LAST_ACK || old == TCP_TIME_WAIT || old == TCP_LISTEN ||
+        old == TCP_CLOSE) {
+      return 0;
+    }
+    err = BPF_CORE_READ(sk, sk_err);
+    if (err == 0 && old != TCP_SYN_SENT) {
+      return 0; // an ordinary close
+    }
+  } else {
+    return 0;
+  }
+
+  statkey key;
+  __builtin_memset(&key, 0, sizeof(key));
+  key.proto = IPPROTO_TCP;
+  key.src_port = ctx->sport; // host order already
+  key.dst_port = ctx->dport;
+  // The address arrays are copied with probe_read: a memcpy would derive a
+  // pointer into ctx, and the verifier refuses to dereference one.
+  if (ctx->family == AF_INET) {
+    __be32 a = 0;
+    bpf_probe_read_kernel(&a, sizeof(a), ctx->saddr);
+    MAP_V4_IN_V6(key.srcip, a);
+    bpf_probe_read_kernel(&a, sizeof(a), ctx->daddr);
+    MAP_V4_IN_V6(key.dstip, a);
+  } else if (ctx->family == AF_INET6) {
+    bpf_probe_read_kernel(&key.srcip, sizeof(key.srcip), ctx->saddr_v6);
+    bpf_probe_read_kernel(&key.dstip, sizeof(key.dstip), ctx->daddr_v6);
+  } else {
+    return 0;
+  }
+  key.netns = sk_netns(sk);
+  if (!annotate_ok(&key)) {
+    return 0;
+  }
+
+  flowkey fk;
+  flowkey_of(&key, &fk);
+  if (role) {
+    bpf_map_update_elem(&flow_role, &fk, &role, BPF_ANY);
+    return 0;
+  }
+  connfail cf = {
+      .netns = key.netns,
+      .reason = conn_fail_reason(err),
+      .dir = old == TCP_SYN_RECV ? DIR_IN : DIR_OUT,
+  };
+  bpf_map_update_elem(&conn_fail, &fk, &cf, BPF_ANY);
   return 0;
 }
 

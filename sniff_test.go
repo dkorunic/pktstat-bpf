@@ -512,6 +512,23 @@ func TestSniffAppProtoICS(t *testing.T) {
 func TestDNP3CRCCheckValue(t *testing.T) {
 	t.Parallel()
 
+	// Every table entry is four reflected bit-steps of its index: no check
+	// input below happens to index all 16 of them.
+	for i := range dnp3CRCNib {
+		v := uint16(i)
+		for range 4 {
+			if v&1 != 0 {
+				v = v>>1 ^ 0xA6BC
+			} else {
+				v >>= 1
+			}
+		}
+
+		if dnp3CRCNib[i] != v {
+			t.Errorf("dnp3CRCNib[%d] = %04x, want %04x", i, dnp3CRCNib[i], v)
+		}
+	}
+
 	if got := dnp3CRCGo([]byte("123456789")); got != 0xEA82 {
 		t.Errorf("CRC-16/DNP check = %04x, want ea82", got)
 	}

@@ -13,6 +13,33 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type kprobeConnfail struct {
+	_      structs.HostLayout
+	Netns  uint32
+	Reason uint8
+	Dir    uint8
+	Pad    [2]uint8
+}
+
+type kprobeDnsCopy struct {
+	_  structs.HostLayout
+	Ev struct {
+		_    structs.HostLayout
+		Off  uint32
+		Len  uint16
+		Kind uint8
+		Pad  uint8
+		Addr struct {
+			_    structs.HostLayout
+			In6U struct {
+				_       structs.HostLayout
+				U6Addr8 [16]uint8
+			}
+		}
+	}
+	Msg [2048]uint8
+}
+
 type kprobeDnsinfo struct {
 	_            structs.HostLayout
 	LatencySumNs uint64
@@ -74,6 +101,33 @@ type kprobeFlowkey struct {
 	Pad     [3]uint8
 }
 
+type kprobeFragkey struct {
+	_     structs.HostLayout
+	Srcip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Dstip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Id    uint32
+	Proto uint8
+	Pad   [3]uint8
+}
+
+type kprobeFragports struct {
+	_       structs.HostLayout
+	SrcPort uint16
+	DstPort uint16
+}
+
 type kprobeStatkey struct {
 	_     structs.HostLayout
 	Srcip struct {
@@ -106,23 +160,31 @@ type kprobeStatvalue struct {
 	Packets  uint64
 	Bytes    uint64
 	TcpFlags uint8
-	Pad      [7]uint8
+	Pad      [3]uint8
+	LastSeen uint32
 }
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	kprobeMapConnFail          = "conn_fail"
+	kprobeMapDnsEvents         = "dns_events"
 	kprobeMapDnsPending        = "dns_pending"
+	kprobeMapDnsScratch        = "dns_scratch"
 	kprobeMapFlowAppProto      = "flow_app_proto"
 	kprobeMapFlowDns           = "flow_dns"
+	kprobeMapFlowFirst         = "flow_first"
+	kprobeMapFlowRole          = "flow_role"
 	kprobeMapFlowRtt           = "flow_rtt"
+	kprobeMapFragPorts         = "frag_ports"
 	kprobeMapPktCount          = "pkt_count"
 	kprobeMapTcpRcvSeq         = "tcp_rcv_seq"
 	kprobeMapTcpSendInflight   = "tcp_send_inflight"
 	kprobeMapTotalCount        = "total_count"
 	kprobeProgIcmpRcv          = "icmp_rcv"
 	kprobeProgIcmpv6Rcv        = "icmpv6_rcv"
+	kprobeProgInetSockSetState = "inet_sock_set_state"
 	kprobeProgIp6LocalOut      = "ip6_local_out"
 	kprobeProgIp6Output        = "ip6_output"
 	kprobeProgIp6SendSkb       = "ip6_send_skb"
@@ -150,6 +212,7 @@ const (
 	kprobeVarFilterPortsOn     = "filter_ports_on"
 	kprobeVarFilterProtos      = "filter_protos"
 	kprobeVarFilterProtosOn    = "filter_protos_on"
+	kprobeVarResolveEnabled    = "resolve_enabled"
 )
 
 // loadKprobe returns the embedded CollectionSpec for kprobe.
@@ -196,6 +259,7 @@ type kprobeSpecs struct {
 type kprobeProgramSpecs struct {
 	IcmpRcv          *ebpf.ProgramSpec `ebpf:"icmp_rcv"`
 	Icmpv6Rcv        *ebpf.ProgramSpec `ebpf:"icmpv6_rcv"`
+	InetSockSetState *ebpf.ProgramSpec `ebpf:"inet_sock_set_state"`
 	Ip6LocalOut      *ebpf.ProgramSpec `ebpf:"ip6_local_out"`
 	Ip6Output        *ebpf.ProgramSpec `ebpf:"ip6_output"`
 	Ip6SendSkb       *ebpf.ProgramSpec `ebpf:"ip6_send_skb"`
@@ -215,10 +279,16 @@ type kprobeProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type kprobeMapSpecs struct {
+	ConnFail        *ebpf.MapSpec `ebpf:"conn_fail"`
+	DnsEvents       *ebpf.MapSpec `ebpf:"dns_events"`
 	DnsPending      *ebpf.MapSpec `ebpf:"dns_pending"`
+	DnsScratch      *ebpf.MapSpec `ebpf:"dns_scratch"`
 	FlowAppProto    *ebpf.MapSpec `ebpf:"flow_app_proto"`
 	FlowDns         *ebpf.MapSpec `ebpf:"flow_dns"`
+	FlowFirst       *ebpf.MapSpec `ebpf:"flow_first"`
+	FlowRole        *ebpf.MapSpec `ebpf:"flow_role"`
 	FlowRtt         *ebpf.MapSpec `ebpf:"flow_rtt"`
+	FragPorts       *ebpf.MapSpec `ebpf:"frag_ports"`
 	PktCount        *ebpf.MapSpec `ebpf:"pkt_count"`
 	TcpRcvSeq       *ebpf.MapSpec `ebpf:"tcp_rcv_seq"`
 	TcpSendInflight *ebpf.MapSpec `ebpf:"tcp_send_inflight"`
@@ -243,6 +313,7 @@ type kprobeVariableSpecs struct {
 	FilterPortsOn  *ebpf.VariableSpec `ebpf:"filter_ports_on"`
 	FilterProtos   *ebpf.VariableSpec `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.VariableSpec `ebpf:"filter_protos_on"`
+	ResolveEnabled *ebpf.VariableSpec `ebpf:"resolve_enabled"`
 }
 
 // kprobeObjects contains all objects after they have been loaded into the kernel.
@@ -265,10 +336,16 @@ func (o *kprobeObjects) Close() error {
 //
 // It can be passed to loadKprobeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type kprobeMaps struct {
+	ConnFail        *ebpf.Map `ebpf:"conn_fail"`
+	DnsEvents       *ebpf.Map `ebpf:"dns_events"`
 	DnsPending      *ebpf.Map `ebpf:"dns_pending"`
+	DnsScratch      *ebpf.Map `ebpf:"dns_scratch"`
 	FlowAppProto    *ebpf.Map `ebpf:"flow_app_proto"`
 	FlowDns         *ebpf.Map `ebpf:"flow_dns"`
+	FlowFirst       *ebpf.Map `ebpf:"flow_first"`
+	FlowRole        *ebpf.Map `ebpf:"flow_role"`
 	FlowRtt         *ebpf.Map `ebpf:"flow_rtt"`
+	FragPorts       *ebpf.Map `ebpf:"frag_ports"`
 	PktCount        *ebpf.Map `ebpf:"pkt_count"`
 	TcpRcvSeq       *ebpf.Map `ebpf:"tcp_rcv_seq"`
 	TcpSendInflight *ebpf.Map `ebpf:"tcp_send_inflight"`
@@ -277,10 +354,16 @@ type kprobeMaps struct {
 
 func (m *kprobeMaps) Close() error {
 	return _KprobeClose(
+		m.ConnFail,
+		m.DnsEvents,
 		m.DnsPending,
+		m.DnsScratch,
 		m.FlowAppProto,
 		m.FlowDns,
+		m.FlowFirst,
+		m.FlowRole,
 		m.FlowRtt,
+		m.FragPorts,
 		m.PktCount,
 		m.TcpRcvSeq,
 		m.TcpSendInflight,
@@ -306,6 +389,7 @@ type kprobeVariables struct {
 	FilterPortsOn  *ebpf.Variable `ebpf:"filter_ports_on"`
 	FilterProtos   *ebpf.Variable `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.Variable `ebpf:"filter_protos_on"`
+	ResolveEnabled *ebpf.Variable `ebpf:"resolve_enabled"`
 }
 
 // kprobePrograms contains all programs after they have been loaded into the kernel.
@@ -314,6 +398,7 @@ type kprobeVariables struct {
 type kprobePrograms struct {
 	IcmpRcv          *ebpf.Program `ebpf:"icmp_rcv"`
 	Icmpv6Rcv        *ebpf.Program `ebpf:"icmpv6_rcv"`
+	InetSockSetState *ebpf.Program `ebpf:"inet_sock_set_state"`
 	Ip6LocalOut      *ebpf.Program `ebpf:"ip6_local_out"`
 	Ip6Output        *ebpf.Program `ebpf:"ip6_output"`
 	Ip6SendSkb       *ebpf.Program `ebpf:"ip6_send_skb"`
@@ -333,6 +418,7 @@ func (p *kprobePrograms) Close() error {
 	return _KprobeClose(
 		p.IcmpRcv,
 		p.Icmpv6Rcv,
+		p.InetSockSetState,
 		p.Ip6LocalOut,
 		p.Ip6Output,
 		p.Ip6SendSkb,

@@ -9,6 +9,7 @@ package main
 import (
 	"cmp"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/signal"
 	"slices"
@@ -550,12 +551,12 @@ func fillFlowRow(row []*tview.TableCell, v statEntry, showProcInfo bool, addrBuf
 		row[8].Text = l2TypeName(v.SrcPort, v.DstPort)
 		row[9].Text = ""
 	default:
-		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
+		addrBuf = appendHostOrAddr(addrBuf[:0], v.SrcHost, v.SrcIP)
 		addrBuf = append(addrBuf, ':')
 		addrBuf = strconv.AppendUint(addrBuf, uint64(v.SrcPort), 10)
 		row[6].Text = string(addrBuf)
 
-		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		addrBuf = appendHostOrAddr(addrBuf[:0], v.DstHost, v.DstIP)
 		addrBuf = append(addrBuf, ':')
 		addrBuf = strconv.AppendUint(addrBuf, uint64(v.DstPort), 10)
 		row[7].Text = string(addrBuf)
@@ -577,4 +578,14 @@ func fillFlowRow(row []*tview.TableCell, v statEntry, showProcInfo bool, addrBuf
 	}
 
 	return addrBuf
+}
+
+// appendHostOrAddr appends the --resolve name when there is one (the TUI has
+// no room for both), else the address.
+func appendHostOrAddr(b []byte, host string, a netip.Addr) []byte {
+	if host != "" {
+		return append(b, host...)
+	}
+
+	return a.AppendTo(b)
 }

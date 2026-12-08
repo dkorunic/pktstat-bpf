@@ -74,6 +74,33 @@ type cgroupSkbFlowkey struct {
 	Pad     [3]uint8
 }
 
+type cgroupSkbFragkey struct {
+	_     structs.HostLayout
+	Srcip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Dstip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Id    uint32
+	Proto uint8
+	Pad   [3]uint8
+}
+
+type cgroupSkbFragports struct {
+	_       structs.HostLayout
+	SrcPort uint16
+	DstPort uint16
+}
+
 type cgroupSkbSockinfo struct {
 	_     structs.HostLayout
 	Comm  [16]uint8
@@ -113,17 +140,21 @@ type cgroupSkbStatvalue struct {
 	Packets  uint64
 	Bytes    uint64
 	TcpFlags uint8
-	Pad      [7]uint8
+	Pad      [3]uint8
+	LastSeen uint32
 }
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	cgroupSkbMapDnsEvents          = "dns_events"
 	cgroupSkbMapDnsPending         = "dns_pending"
 	cgroupSkbMapFlowAppProto       = "flow_app_proto"
 	cgroupSkbMapFlowDns            = "flow_dns"
+	cgroupSkbMapFlowFirst          = "flow_first"
 	cgroupSkbMapFlowRtt            = "flow_rtt"
+	cgroupSkbMapFragPorts          = "frag_ports"
 	cgroupSkbMapPktCount           = "pkt_count"
 	cgroupSkbMapSockInfo           = "sock_info"
 	cgroupSkbMapTotalCount         = "total_count"
@@ -145,6 +176,7 @@ const (
 	cgroupSkbVarFilterPortsOn      = "filter_ports_on"
 	cgroupSkbVarFilterProtos       = "filter_protos"
 	cgroupSkbVarFilterProtosOn     = "filter_protos_on"
+	cgroupSkbVarResolveEnabled     = "resolve_enabled"
 )
 
 // loadCgroupSkb returns the embedded CollectionSpec for cgroupSkb.
@@ -199,10 +231,13 @@ type cgroupSkbProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type cgroupSkbMapSpecs struct {
+	DnsEvents    *ebpf.MapSpec `ebpf:"dns_events"`
 	DnsPending   *ebpf.MapSpec `ebpf:"dns_pending"`
 	FlowAppProto *ebpf.MapSpec `ebpf:"flow_app_proto"`
 	FlowDns      *ebpf.MapSpec `ebpf:"flow_dns"`
+	FlowFirst    *ebpf.MapSpec `ebpf:"flow_first"`
 	FlowRtt      *ebpf.MapSpec `ebpf:"flow_rtt"`
+	FragPorts    *ebpf.MapSpec `ebpf:"frag_ports"`
 	PktCount     *ebpf.MapSpec `ebpf:"pkt_count"`
 	SockInfo     *ebpf.MapSpec `ebpf:"sock_info"`
 	TotalCount   *ebpf.MapSpec `ebpf:"total_count"`
@@ -226,6 +261,7 @@ type cgroupSkbVariableSpecs struct {
 	FilterPortsOn  *ebpf.VariableSpec `ebpf:"filter_ports_on"`
 	FilterProtos   *ebpf.VariableSpec `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.VariableSpec `ebpf:"filter_protos_on"`
+	ResolveEnabled *ebpf.VariableSpec `ebpf:"resolve_enabled"`
 }
 
 // cgroupSkbObjects contains all objects after they have been loaded into the kernel.
@@ -248,10 +284,13 @@ func (o *cgroupSkbObjects) Close() error {
 //
 // It can be passed to loadCgroupSkbObjects or ebpf.CollectionSpec.LoadAndAssign.
 type cgroupSkbMaps struct {
+	DnsEvents    *ebpf.Map `ebpf:"dns_events"`
 	DnsPending   *ebpf.Map `ebpf:"dns_pending"`
 	FlowAppProto *ebpf.Map `ebpf:"flow_app_proto"`
 	FlowDns      *ebpf.Map `ebpf:"flow_dns"`
+	FlowFirst    *ebpf.Map `ebpf:"flow_first"`
 	FlowRtt      *ebpf.Map `ebpf:"flow_rtt"`
+	FragPorts    *ebpf.Map `ebpf:"frag_ports"`
 	PktCount     *ebpf.Map `ebpf:"pkt_count"`
 	SockInfo     *ebpf.Map `ebpf:"sock_info"`
 	TotalCount   *ebpf.Map `ebpf:"total_count"`
@@ -259,10 +298,13 @@ type cgroupSkbMaps struct {
 
 func (m *cgroupSkbMaps) Close() error {
 	return _CgroupSkbClose(
+		m.DnsEvents,
 		m.DnsPending,
 		m.FlowAppProto,
 		m.FlowDns,
+		m.FlowFirst,
 		m.FlowRtt,
+		m.FragPorts,
 		m.PktCount,
 		m.SockInfo,
 		m.TotalCount,
@@ -287,6 +329,7 @@ type cgroupSkbVariables struct {
 	FilterPortsOn  *ebpf.Variable `ebpf:"filter_ports_on"`
 	FilterProtos   *ebpf.Variable `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.Variable `ebpf:"filter_protos_on"`
+	ResolveEnabled *ebpf.Variable `ebpf:"resolve_enabled"`
 }
 
 // cgroupSkbPrograms contains all programs after they have been loaded into the kernel.

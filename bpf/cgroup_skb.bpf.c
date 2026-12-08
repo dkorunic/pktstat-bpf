@@ -29,7 +29,7 @@ process_cgroup_skb(struct __sk_buff *skb, __u8 dir) {
     return;
   }
 
-  pkt_ctx pc = {.skb = skb, .data = (void *)(long)skb->data};
+  pkt_ctx pc = {.ctx = skb, .skb = skb, .data = (void *)(long)skb->data};
   void *data_end = (void *)(long)skb->data_end;
   __u64 pkt_len = skb->len;
 

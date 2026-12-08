@@ -348,6 +348,23 @@ func startDrops(objs dropObjects, links []link.Link) []link.Link {
 // close function for its objects. A failure — most often the nf_nat module
 // not being loaded — only loses the NAT annotation, so it is a warning and
 // the capture runs on without it.
+// startConnFail attaches the failed-connection tracker (KProbes mode). The
+// tracepoint is 4.16+; without it rows just carry no connFail.
+func startConnFail(prog *ebpf.Program, links []link.Link) []link.Link {
+	if aggregateTotalsOnly() {
+		return links
+	}
+
+	l, err := link.Tracepoint("sock", "inet_sock_set_state", prog, nil)
+	if err != nil {
+		log.Printf("Warning: failed-connection tracking disabled: %v", err)
+
+		return links
+	}
+
+	return append(links, l)
+}
+
 func startNAT() ([]link.Link, func()) {
 	if !*trackNAT {
 		return nil, func() {}

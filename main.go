@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -76,6 +77,8 @@ func run() int {
 
 	warnOnMultipleCaptureModes()
 
+	defer enableBPFStats()()
+
 	metricsLn := listenMetrics()
 
 	// Set below from whichever mode-specific BPF object is loaded.
@@ -83,6 +86,7 @@ func run() int {
 		pktCount   *ebpf.Map
 		l7Map      *ebpf.Map
 		totalCount *ebpf.Map
+		dnsEvents  *ebpf.Map // nil in --drops, which sees no DNS answers
 	)
 
 	switch {
@@ -98,8 +102,11 @@ func run() int {
 
 		defer func() { _ = objsDrop.Close() }()
 
+		trackPrograms(&objsDrop)
+
 		pktCount = objsDrop.PktCount
 		totalCount = objsDrop.TotalCount
+		flowFirstMap = objsDrop.FlowFirst
 
 		dropReasonNames = loadDropReasons()
 		links = startDrops(objsDrop, links)
@@ -120,11 +127,15 @@ func run() int {
 
 		defer func() { _ = objsCgroupSkb.Close() }()
 
+		trackPrograms(&objsCgroupSkb)
+
 		pktCount = objsCgroupSkb.PktCount
 		l7Map = objsCgroupSkb.FlowAppProto
 		totalCount = objsCgroupSkb.TotalCount
+		flowFirstMap = objsCgroupSkb.FlowFirst
 		flowRTTMap = objsCgroupSkb.FlowRtt
 		flowDNSMap = objsCgroupSkb.FlowDns
+		dnsEvents = objsCgroupSkb.DnsEvents
 
 		cgroupSpec := loadAndPatchSpec("cgroup", loadCgroup, cgroupFsMagic)
 
@@ -134,6 +145,8 @@ func run() int {
 		}
 
 		defer func() { _ = objsCgroup.Close() }()
+
+		trackPrograms(&objsCgroup)
 
 		cGroupCacheInit()
 
@@ -163,11 +176,17 @@ func run() int {
 
 		defer func() { _ = objsKprobe.Close() }()
 
+		trackPrograms(&objsKprobe)
+
 		pktCount = objsKprobe.PktCount
 		l7Map = objsKprobe.FlowAppProto
 		totalCount = objsKprobe.TotalCount
+		flowFirstMap = objsKprobe.FlowFirst
 		flowRTTMap = objsKprobe.FlowRtt
 		flowDNSMap = objsKprobe.FlowDns
+		dnsEvents = objsKprobe.DnsEvents
+		connFailMap = objsKprobe.ConnFail
+		flowRoleMap = objsKprobe.FlowRole
 
 		cgroupSpec := loadAndPatchSpec("cgroup", loadCgroup, cgroupFsMagic)
 
@@ -178,9 +197,12 @@ func run() int {
 
 		defer func() { _ = objsCgroup.Close() }()
 
+		trackPrograms(&objsCgroup)
+
 		cGroupCacheInit()
 
 		links = startKProbes(kprobeHooks(&objsKprobe), links)
+		links = startConnFail(objsKprobe.InetSockSetState, links)
 		links = startCGroupTrace(objsCgroup, links)
 
 		rd, err := cGroupWatcher(objsCgroup)
@@ -204,11 +226,16 @@ func run() int {
 
 		defer func() { _ = objsXDP.Close() }()
 
+		trackPrograms(&objsXDP)
+
 		pktCount = objsXDP.PktCount
 		l7Map = objsXDP.FlowAppProto
 		totalCount = objsXDP.TotalCount
+		flowFirstMap = objsXDP.FlowFirst
 		flowDNSMap = objsXDP.FlowDns
+		dnsEvents = objsXDP.DnsEvents
 
+		setIfaceNames(ifaces)
 		links = startXDP(objsXDP, ifaces, links)
 
 	// TC (default)
@@ -224,12 +251,17 @@ func run() int {
 
 		defer func() { _ = objsTC.Close() }()
 
+		trackPrograms(&objsTC)
+
 		pktCount = objsTC.PktCount
 		l7Map = objsTC.FlowAppProto
 		totalCount = objsTC.TotalCount
+		flowFirstMap = objsTC.FlowFirst
 		flowRTTMap = objsTC.FlowRtt
 		flowDNSMap = objsTC.FlowDns
+		dnsEvents = objsTC.DnsEvents
 
+		setIfaceNames(ifaces)
 		links = startTC(objsTC, ifaces, links)
 	}
 
@@ -237,6 +269,11 @@ func run() int {
 	links = append(links, natLinks...)
 
 	defer closeNAT()
+
+	defer startResolver(dnsEvents)()
+
+	// Before the objects' Close defers run: their programs must be open.
+	defer logProgStats()
 
 	c1, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -336,6 +373,27 @@ func lookupIfaces(names string) []*net.Interface {
 	}
 
 	return ifaces
+}
+
+// ifaceNames names the TC/XDP interfaces by index; nil in other modes. There
+// the key's netns slot carries the interface index (see statkey in
+// bpf/counter_common.h), which addStats turns into statEntry.Iface.
+var ifaceNames map[uint32]string
+
+func setIfaceNames(ifaces []*net.Interface) {
+	ifaceNames = make(map[uint32]string, len(ifaces))
+	for _, i := range ifaces {
+		ifaceNames[uint32(i.Index)] = i.Name //nolint:gosec // kernel ifindex is a positive int32
+	}
+}
+
+// ifaceName names the interface with index idx, falling back to the number.
+func ifaceName(idx uint32) string {
+	if n, ok := ifaceNames[idx]; ok {
+		return n
+	}
+
+	return strconv.FormatUint(uint64(idx), 10)
 }
 
 // splitIfaceNames splits the --iface list, dropping blanks and duplicates: the
@@ -625,8 +683,22 @@ func loadAndPatchSpec(name string, loader func() (*ebpf.CollectionSpec, error),
 	applyAggregateOnly(spec)
 	applyFlowFilter(spec)
 	applyMarkFilter(spec)
+	applyResolve(spec)
 
 	return spec
+}
+
+// applyResolve turns on the DNS answer copy (resolve_enabled) for --resolve.
+func applyResolve(spec *ebpf.CollectionSpec) {
+	if !resolving {
+		return
+	}
+
+	if v, ok := spec.Variables["resolve_enabled"]; ok && v != nil {
+		if err := v.Set(uint8(1)); err != nil {
+			log.Printf("Warning: --resolve disabled: %v", err)
+		}
+	}
 }
 
 // shrinkUnusedMaps cuts maps a program declares (via the shared header) but
@@ -674,7 +746,7 @@ func applyMaxEntries(spec *ebpf.CollectionSpec) {
 		return
 	}
 
-	for _, name := range [...]string{"pkt_count", "sock_info", "flow_app_proto", "flow_rtt", "flow_dns", "nat_xlat"} {
+	for _, name := range [...]string{"pkt_count", "sock_info", "flow_app_proto", "flow_rtt", "flow_dns", "nat_xlat", "conn_fail", "flow_first", "flow_role"} {
 		if m, ok := spec.Maps[name]; ok && m != nil {
 			m.MaxEntries = uint32(*maxEntries) //nolint:gosec // bounded to MaxUint32 in parseFlags
 		}

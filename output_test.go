@@ -911,6 +911,7 @@ func TestAggKeyFuncAll(t *testing.T) {
 	e := mkAggEntry(protoTCP, "/sys/fs/cgroup/x", testComm, 42, 100, 2)
 	e.SrcPort, e.DstPort = 40000, 443
 	e.Dir = "out"
+	e.Role = roleClient
 
 	want := map[string]string{
 		"cgroup":    "/sys/fs/cgroup/x",
@@ -925,9 +926,14 @@ func TestAggKeyFuncAll(t *testing.T) {
 		"srcnet":    "10.0.0.0/24",
 		"dstnet":    "10.0.0.0/24",
 		"pair":      testSrcIP + " -> " + testDstIP,
+		"srchost":   testSrcIP, // no --resolve name: the address
+		"dsthost":   testDstIP,
+		"connfail":  "",
 		"dir":       "out",
 		"pod":       "",
 		"container": "",
+		"service":   testDstIP + ":443/TCP",
+		"iface":     "",
 	}
 
 	// aggregateKeys is the source of truth for the flag help text; every
@@ -1682,5 +1688,38 @@ func TestOutputL2Row(t *testing.T) {
 
 	if got := aggKeyFuncs["srcip"](e); got != e.SrcMAC {
 		t.Errorf("srcip group key = %q, want the MAC", got)
+	}
+}
+
+func TestFlowDeltasKeepsNewConnFail(t *testing.T) { //nolint:paralleltest // flowDeltas has no shared state, kept serial for clarity
+	fail := mkEntry(protoTCP, 40000, 443)
+	fail.Packets, fail.Bytes, fail.ConnFail = 0, 0, connFailName(1)
+
+	prev := map[flowID]flowCounters{}
+
+	if got := flowDeltas([]statEntry{fail}, &prev, 1, false); len(got) != 1 || got[0].ConnFail != "refused" {
+		t.Fatalf("first interval: got %+v, want the refused connection", got)
+	}
+
+	if got := flowDeltas([]statEntry{fail}, &prev, 1, false); len(got) != 0 {
+		t.Fatalf("second interval: got %d rows, want the failure reported once", len(got))
+	}
+}
+
+func TestOutputResolveAndConnFail(t *testing.T) {
+	t.Parallel()
+
+	e := mkEntry(protoTCP, 40000, 443)
+	e.DstHost, e.ConnFail = "example.com", connFailName(3)
+
+	out := outputPlain([]statEntry{e}, false)
+	for _, want := range []string{"dstHost: example.com", "connFail: timeout"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("outputPlain missing %q in:\n%s", want, out)
+		}
+	}
+
+	if got := aggKeyFuncs["dsthost"](e); got != "example.com" {
+		t.Errorf("dsthost key = %q", got)
 	}
 }

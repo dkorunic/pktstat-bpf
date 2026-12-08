@@ -1,0 +1,121 @@
+// @license
+// Copyright (C) 2026  Dinko Korunic
+//
+// SPDX-License-Identifier: MIT
+
+//go:build cgo
+
+package main
+
+import (
+	"math/rand/v2"
+	"testing"
+
+	"github.com/dkorunic/pktstat-bpf/internal/sniffc"
+)
+
+// sniffSeeds are full positive frames, one or more per signature. Mutating
+// one or two bytes of each (randomly, or by ±1 to land on a range bound)
+// drives the comparison through every condition of every signature, which
+// uniformly random bytes almost never reach.
+var sniffSeeds = [][]byte{
+	[]byte("GET / HTTP/1"), []byte("POST /a HTTP"), []byte("HTTP/1.1 200"), []byte("SSH-2.0-Open"),
+	{0x16, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00, 0x01, 0xFC, 0x03, 0x03, 0x00},
+	{0x16, 0xFE, 0xFD, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC8},
+	{0xC3, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+	{0x03, 0x00, 0x00, 0x13, 0x0E, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01},
+	{0x03, 0x00, 0x00, 0x16, 0x11, 0xE0, 0x00, 0x00, 0x00, 0x01, 0x00, 0xC1},
+	{0x03, 0x00, 0x00, 0x1F, 0x02, 0xF0, 0x80, 0x32, 0x01, 0x00, 0x00, 0x05},
+	{0x03, 0x00, 0x00, 0x1F, 0x02, 0xF0, 0x80, 0x72, 0x01, 0x00, 0x14, 0x31},
+	{0x00, 0x00, 0x00, 0x65, 0x00, 0x03, 0x00, 0x00, 0x75, 0x73, 0x65, 0x72},
+	{0x00, 0x00, 0x00, 0x08, 0x04, 0xD2, 0x16, 0x2F, 0x00, 0x00, 0x00, 0x00},
+	{0x10, 0x23, 0x00, 0x04, 'M', 'Q', 'T', 'T', 0x04, 0x02, 0x00, 0x3C},
+	{0x10, 0x2C, 0x00, 0x06, 'M', 'Q', 'I', 's', 'd', 'p', 0x03, 0x02},
+	{0x01, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00, 0x00},
+	{0x80, 0x01, 0x00, 0x03, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13},
+	{0x05, 0x64, 0x05, 0xC9, 0x01, 0x00, 0x00, 0x04, 0xA6, 0x57, 0x00, 0x00},
+	{'H', 'E', 'L', 'F', 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+	{'M', 'S', 'G', 'C', 0x6E, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00},
+	{0x68, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x64, 0x01, 0x06, 0x00, 0x01, 0x00},
+	{0x68, 0x12, 0x02, 0x00, 0x04, 0x00, 0x0D, 0x01, 0x2F, 0x00, 0x01, 0x00},
+}
+
+// sniffCompare fails t if the Go mirror and the C sniffer disagree on in.
+func sniffCompare(t *testing.T, in []byte, l4 uint8) {
+	t.Helper()
+
+	if goRes, cRes := sniffAppProtoGo(in, l4), sniffc.Sniff(in, l4); goRes != cRes {
+		t.Fatalf("sniffer drift on % x (l4 %d): Go %d (%s), C %d (%s)",
+			in, l4, goRes, appProtoToString(goRes), cRes, appProtoToString(cRes))
+	}
+}
+
+// TestSniffAppProtoMatchesC holds sniffAppProtoGo to the BPF C it mirrors,
+// over random buffers of every peek length the C accepts.
+func TestSniffAppProtoMatchesC(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // reproducible test input, not crypto
+
+	buf := make([]byte, sniffc.PeekLen)
+
+	for range 300_000 {
+		copy(buf, sniffSeeds[rng.IntN(len(sniffSeeds))])
+
+		for range rng.IntN(3) {
+			i := rng.IntN(len(buf))
+			switch rng.IntN(3) {
+			case 0:
+				buf[i] = byte(rng.Uint32())
+			case 1:
+				buf[i]++
+			default:
+				buf[i]--
+			}
+		}
+
+		l4 := ipprotoTCP
+		if rng.IntN(2) == 0 {
+			l4 = ipprotoUDP
+		}
+
+		// The BPF callers pass 8 or 12; shorter lengths still must agree.
+		n := sniffc.PeekLen
+		if rng.IntN(4) == 0 {
+			n = rng.IntN(sniffc.PeekLen + 1)
+		}
+
+		sniffCompare(t, buf[:n], l4)
+	}
+}
+
+// TestDNP3CRCMatchesC compares the CRC on its own: mutated DNP3 frames almost
+// never carry a valid CRC, so the sniffer comparison barely reaches the table.
+func TestDNP3CRCMatchesC(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewPCG(3, 4)) //nolint:gosec // reproducible test input, not crypto
+
+	var hdr [8]byte
+
+	for range 100_000 {
+		for i := range hdr {
+			hdr[i] = byte(rng.Uint32())
+		}
+
+		if g, c := dnp3CRCGo(hdr[:]), sniffc.DNP3CRC(hdr); g != c {
+			t.Fatalf("dnp3 CRC drift on % x: Go %04x, C %04x", hdr, g, c)
+		}
+	}
+}
+
+func FuzzSniffAppProtoMatchesC(f *testing.F) {
+	for _, p := range sniffSeeds {
+		f.Add(p, ipprotoTCP)
+		f.Add(p, ipprotoUDP)
+	}
+
+	f.Fuzz(func(t *testing.T, in []byte, l4 uint8) {
+		sniffCompare(t, in[:min(len(in), sniffc.PeekLen)], l4)
+	})
+}

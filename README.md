@@ -244,13 +244,15 @@ FLAGS
       --top UINT               show only the top N rows (0 = all) (default: 0)
       --no-arp                 disable ARP capture in TC/XDP modes (skips parse_arp dispatch)
   -a, --aggregate              if true, output aggregate totals instead of per-flow rows
-      --aggregate-by STRING    aggregate grouped by a key (implies --aggregate); one of: cgroup, comm, container, dir, dnsrcode, dstip, dstnet, dstport, l7, netns, pair, pid, pod, proto, reason, srcip, srcnet, srcport, tcpflags
+      --aggregate-by STRING    aggregate grouped by a key (implies --aggregate); one of: cgroup, comm, connfail, container, dir, dnsrcode, dsthost, dstip, dstnet, dstport, iface, l7, netns, pair, pid, pod, proto, reason, service, srchost, srcip, srcnet, srcport, tcpflags
       --exit-over STRING       exit with status 2 if the aggregate bitrate exceeds this threshold, e.g. 100Mbps (implies --aggregate)
       --exit-over-pps STRING   exit with status 2 if the aggregate packet rate exceeds this threshold, e.g. 50k (implies --aggregate)
       --host STRING            only show flows whose source or destination is in these comma-separated IPs/CIDRs
       --port STRING            only show TCP/UDP flows whose source or destination port is in this comma-separated list
       --proto STRING           only show flows of these comma-separated protocols, e.g. tcp,udp,icmpv4
       --netns STRING           only count these comma-separated network namespaces: /run/netns names, inode numbers or /proc/PID/ns/net paths (--kprobes, --cgroup, --drops)
+      --resolve                name hosts from the DNS answers and TLS SNI seen in the captured traffic (no lookups are made)
+      --bpf-stats              report the run time of pktstat-bpf's own eBPF programs at exit and under --metrics (kernel 5.8+)
       --nat                    annotate flows with their NAT translation (kprobe on nf_nat_manip_pkt; needs the nf_nat module)
       --metrics STRING         serve Prometheus metrics at http://ADDR/metrics, e.g. :9090 (per-group series with --aggregate-by)
       --mark STRING            only count packets whose skb mark matches MARK[/MASK] (TC, --cgroup, --drops)
@@ -316,9 +318,14 @@ When the per-flow map is too small for the number of flows, its LRU eviction dis
 Rows can carry more than byte and packet counts. Each annotation is omitted when absent.
 
 - **TCP flags** (`flags: SYN|ACK`, JSON `tcpFlags`): the union of the flags seen on the flow, in TC, XDP, cgroup and drops modes. A flow stuck at `SYN` never completed its handshake, and an `RST` was a reset. In `--drops`, `flags: SYN` with `reason: NO_SOCKET` is a connection attempt to a closed port. KProbes rows have none, because those hooks see socket calls, not segments. `--aggregate-by tcpflags` groups by them.
-- **TCP round-trip time** (`srtt: 1.2ms`, JSON `srttUs`): the connection's smoothed RTT as the kernel last estimated it (`tcp_sock.srtt_us`). It is a gauge, the latest value rather than an average over the run, and appears once the kernel has a first sample. KProbes reads it whenever the process sends or reads. cgroup mode reads it from the packet's socket in both directions. TC reads it on egress: an ingress packet has no socket yet at that hook, so the ingress row takes the value from its egress counterpart. XDP has no socket and no RTT. Only TCP that terminates on this host has a socket, so forwarded traffic has none.
+- **TCP round-trip time** (`srtt: 1.2ms`, JSON `srttUs`): the connection's smoothed RTT as the kernel last estimated it (`tcp_sock.srtt_us`). It is a gauge, the latest value rather than an average over the run, and appears once the kernel has a first sample. KProbes reads it whenever the process sends or reads. cgroup mode reads it from the packet's socket in both directions. TC reads it on egress: an ingress packet has no socket yet at that hook, so the ingress row takes the value from its egress counterpart. XDP has no socket and no RTT. Only TCP that terminates on this host has a socket, so forwarded traffic has none. Values above 60 s are discarded as junk rather than shown.
 - **DNS** (`dns: NXDOMAIN, dnsErrors: 1/3, dnsLatency: 4ms`; JSON `dnsRcode`, `dnsResponses`, `dnsErrors`, `dnsLatencyUs`): for UDP flows to or from port 53, the number of responses, how many had a non-zero response code, the latest response code, and the mean time from query to response. Both rows of an exchange carry it. Latency needs both packets: XDP sees only ingress, so on a client it reports response codes without latency. KProbes reads only linear packet data, which usually holds a DNS message. DNS over TCP and DoH/DoT are not tracked. `--aggregate-by dnsrcode` groups by the latest response code.
 - **NAT** (`nat: 10.244.0.7:8080 -> 192.0.2.10:50000`, JSON `natSrcIp`/`natDstIp`/`natSrcPort`/`natDstPort`, with `--nat`): the flow's other side of a netfilter NAT. A pre-NAT row shows where it was translated to, and a post-NAT row shows where it came from. Typical cases are a Kubernetes or Docker service address and the pod behind it, or a masqueraded client and its public address. It works in every mode, through a kprobe on `nf_nat_manip_pkt`, so the `nf_nat` module must be loaded. If it is not, pktstat-bpf warns and runs without NAT. TCP and UDP only. IPVS (kube-proxy's `ipvs` mode) is a different code path and is not covered.
+- **Host names** (`srcHost: api.github.com`, JSON `srcHost`/`dstHost`, with `--resolve`): the name a DNS answer seen in the captured traffic gave the address, i.e. the name the application asked for (CNAME chains map back to it), or the server name (SNI) a TLS client sent in its ClientHello. No lookups are made: a reverse (PTR) query is slow, tells the resolver what is being watched, and names a CDN edge rather than the site. A name therefore appears only once its DNS answer or TLS handshake has passed by after pktstat-bpf started; long-lived connections opened earlier stay unnamed. It works in TC, XDP, cgroup and KProbes modes. DNS comes from UDP only (not DoT/DoH), from the first 512 bytes of each response. SNI comes from the first ClientHello of each TCP flow, up to 2048 bytes of it: a hello whose name sits past that, or past the first segment in the packet modes (large post-quantum key shares can push it there), stays unnamed, and Encrypted Client Hello hides the real name. The TUI shows the name in place of the address. `--aggregate-by srchost` / `dsthost` group by it, falling back to the address.
+- **Interface** (`iface: eth1`, JSON `iface`, TC and XDP): the interface the row was counted on. Plain output shows it only when `--iface` names more than one. `--aggregate-by iface` totals traffic per interface.
+- **First and last seen** (JSON `firstSeen`, `lastSeen`, `idleSec`, `flowBitrate`): when the flow was first and last counted, to the second, how long it has been idle, and its bitrate over its own active span (at least one second). `bitrate` is unchanged: it spreads the bytes over the whole run, so sorting and aggregates compare flows on one scale, while `flowBitrate` shows how fast a short burst actually was. Every mode. A flow evicted from the LRU map and seen again starts over.
+- **Role** (JSON `role`: `client` or `server`, of the row's source end): in KProbes mode it is exact for TCP, taken from the handshake (`SYN_SENT` → `ESTABLISHED` is the side that connected, `SYN_RECV` → `ESTABLISHED` the side that accepted). Otherwise, and for UDP, it is inferred: the end on an ephemeral port (this host's `ip_local_port_range`, or 49152 and above) is the client. Where that range covers nearly every port (1024–65535 is common), the endpoint that recurs across flows is the server. A one-off pair of high ports stays unknown. `--aggregate-by service` groups by the server end (`10.0.0.1:443/TCP`), which totals each service's traffic across all its clients.
+- **Failed connections** (`connFail: refused`, JSON `connFail`, KProbes mode): why a TCP connection failed or was torn down: `refused` (RST to the SYN), `timeout`, `host-unreachable`, `net-unreachable`, `reset` (RST on an established connection), or `aborted` (the application gave up while still connecting). It comes from the `sock:inet_sock_set_state` tracepoint (kernel 4.16+). A connection that never carried data has no counted row, so it gets one of its own with zero packets; with `--interval` it is reported once, in the interval it failed in. `--aggregate-by connfail` groups by the reason.
 
 `--cgroup <path>` measures ingress and egress traffic for the specified control group. Process command name and process ID are displayed when available.
 
@@ -333,7 +340,7 @@ pktstat-bpf --drops --aggregate-by reason
 pktstat-bpf --drops --netns web --exit-over-pps 100 --timeout 10s
 ```
 
-`--max-entries <n>` overrides the compile-time default `MaxEntries` for all sized BPF maps: `pkt_count` (per-flow counters), `flow_app_proto` (L7 labels), and `sock_info` (PID attribution in cgroup mode). A value of `0` keeps the default. Increase it on very busy systems where flow cardinality exceeds the default and you observe truncated output.
+`--max-entries <n>` overrides the compile-time default `MaxEntries` for all sized BPF maps: `pkt_count` (per-flow counters), `flow_app_proto` (L7 labels), `sock_info` (PID attribution in cgroup mode), and the per-flow annotation maps (`flow_rtt`, `flow_dns`, `nat_xlat`, `conn_fail`). A value of `0` keeps the default. Increase it on very busy systems where flow cardinality exceeds the default and you observe truncated output.
 
 `--no-arp` disables ARP capture in TC and XDP modes. ARP is enabled by default; pass this flag to skip the `parse_arp` dispatch entirely (e.g. on hosts where ARP traffic is noise). The flag is a no-op in KProbes and cgroup modes, which do not see ARP.
 
@@ -451,6 +458,17 @@ pktstat-bpf --kprobes --timeout 5s --aggregate-by comm --exit-over 50Mbps
 > [!NOTE]
 > Which capture mode you pick changes what the total *means*. `--cgroup` counts `skb->len`, closest to real bandwidth. `--kprobes` counts payload bytes handed down from userspace at hooks like `tcp_sendmsg`, which is not the same as wire bytes. For bandwidth threshold checks against a cgroup, prefer `--cgroup`. See [Byte and packet accounting](#byte-and-packet-accounting).
 
+### Overhead of pktstat-bpf itself
+
+`--bpf-stats` asks the kernel to time every run of pktstat-bpf's eBPF programs (`BPF_ENABLE_STATS`, kernel 5.8+) and reports, at exit on stderr, the runs, total and per-run time of each program:
+
+```
+eBPF tc_ingress: 289 runs, 345.443µs total, 1.195µs/run
+eBPF tc_egress: 77 runs, 110.046µs total, 1.429µs/run
+```
+
+The same figures are exported under `--metrics`. While the flag is on, the kernel times every BPF program on the host, not just these, which costs a little itself; it turns off when pktstat-bpf exits.
+
 ### Prometheus metrics
 
 `--metrics ADDR` serves the counters at `http://ADDR/metrics` in the Prometheus text format, in every capture mode and alongside the CLI or TUI. The listener is bound at startup, so a busy port fails before anything is attached. For a long-running exporter, disable the timeout:
@@ -464,5 +482,7 @@ pktstat-bpf --kprobes --timeout 0 --metrics :9090 --aggregate-by comm > /dev/nul
 | `pktstat_bytes_total`, `pktstat_packets_total` | counter | `total_count`: exact, immune to flow-table eviction |
 | `pktstat_group_bytes_total{KEY="…"}`, `pktstat_group_packets_total{KEY="…"}` | counter | per `--aggregate-by KEY` group |
 | `pktstat_group_flows{KEY="…"}` | gauge | flows in the group |
+| `pktstat_bpf_prog_runs_total{prog="…"}`, `pktstat_bpf_prog_run_seconds_total{prog="…"}` | counter | with `--bpf-stats`: runs and run time of each of pktstat-bpf's eBPF programs |
+| `pktstat_resolve_events_lost_total` | counter | with `--resolve`: DNS answers and TLS ClientHellos lost to a full perf buffer, so their names are missing |
 
 The label name is the `--aggregate-by` key itself (`comm`, `cgroup`, `dstnet`, …). Per-group series exist only with `--aggregate-by`, because per-flow labels would create one series per 5-tuple. The `--host`/`--port`/`--proto` filters apply. Group counters are summed over the LRU flow table, so an evicted flow lowers its group's counter, which Prometheus reads as a counter reset; raise `--max-entries` if pktstat-bpf warns about unattributed bytes.

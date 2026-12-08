@@ -74,6 +74,33 @@ type dropFlowkey struct {
 	Pad     [3]uint8
 }
 
+type dropFragkey struct {
+	_     structs.HostLayout
+	Srcip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Dstip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Id    uint32
+	Proto uint8
+	Pad   [3]uint8
+}
+
+type dropFragports struct {
+	_       structs.HostLayout
+	SrcPort uint16
+	DstPort uint16
+}
+
 type dropStatkey struct {
 	_     structs.HostLayout
 	Srcip struct {
@@ -106,17 +133,21 @@ type dropStatvalue struct {
 	Packets  uint64
 	Bytes    uint64
 	TcpFlags uint8
-	Pad      [7]uint8
+	Pad      [3]uint8
+	LastSeen uint32
 }
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	dropMapDnsEvents      = "dns_events"
 	dropMapDnsPending     = "dns_pending"
 	dropMapFlowAppProto   = "flow_app_proto"
 	dropMapFlowDns        = "flow_dns"
+	dropMapFlowFirst      = "flow_first"
 	dropMapFlowRtt        = "flow_rtt"
+	dropMapFragPorts      = "frag_ports"
 	dropMapPktCount       = "pkt_count"
 	dropMapTotalCount     = "total_count"
 	dropProgKfreeSkb      = "kfree_skb"
@@ -133,6 +164,7 @@ const (
 	dropVarFilterPortsOn  = "filter_ports_on"
 	dropVarFilterProtos   = "filter_protos"
 	dropVarFilterProtosOn = "filter_protos_on"
+	dropVarResolveEnabled = "resolve_enabled"
 )
 
 // loadDrop returns the embedded CollectionSpec for drop.
@@ -184,10 +216,13 @@ type dropProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type dropMapSpecs struct {
+	DnsEvents    *ebpf.MapSpec `ebpf:"dns_events"`
 	DnsPending   *ebpf.MapSpec `ebpf:"dns_pending"`
 	FlowAppProto *ebpf.MapSpec `ebpf:"flow_app_proto"`
 	FlowDns      *ebpf.MapSpec `ebpf:"flow_dns"`
+	FlowFirst    *ebpf.MapSpec `ebpf:"flow_first"`
 	FlowRtt      *ebpf.MapSpec `ebpf:"flow_rtt"`
+	FragPorts    *ebpf.MapSpec `ebpf:"frag_ports"`
 	PktCount     *ebpf.MapSpec `ebpf:"pkt_count"`
 	TotalCount   *ebpf.MapSpec `ebpf:"total_count"`
 }
@@ -209,6 +244,7 @@ type dropVariableSpecs struct {
 	FilterPortsOn  *ebpf.VariableSpec `ebpf:"filter_ports_on"`
 	FilterProtos   *ebpf.VariableSpec `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.VariableSpec `ebpf:"filter_protos_on"`
+	ResolveEnabled *ebpf.VariableSpec `ebpf:"resolve_enabled"`
 }
 
 // dropObjects contains all objects after they have been loaded into the kernel.
@@ -231,20 +267,26 @@ func (o *dropObjects) Close() error {
 //
 // It can be passed to loadDropObjects or ebpf.CollectionSpec.LoadAndAssign.
 type dropMaps struct {
+	DnsEvents    *ebpf.Map `ebpf:"dns_events"`
 	DnsPending   *ebpf.Map `ebpf:"dns_pending"`
 	FlowAppProto *ebpf.Map `ebpf:"flow_app_proto"`
 	FlowDns      *ebpf.Map `ebpf:"flow_dns"`
+	FlowFirst    *ebpf.Map `ebpf:"flow_first"`
 	FlowRtt      *ebpf.Map `ebpf:"flow_rtt"`
+	FragPorts    *ebpf.Map `ebpf:"frag_ports"`
 	PktCount     *ebpf.Map `ebpf:"pkt_count"`
 	TotalCount   *ebpf.Map `ebpf:"total_count"`
 }
 
 func (m *dropMaps) Close() error {
 	return _DropClose(
+		m.DnsEvents,
 		m.DnsPending,
 		m.FlowAppProto,
 		m.FlowDns,
+		m.FlowFirst,
 		m.FlowRtt,
+		m.FragPorts,
 		m.PktCount,
 		m.TotalCount,
 	)
@@ -267,6 +309,7 @@ type dropVariables struct {
 	FilterPortsOn  *ebpf.Variable `ebpf:"filter_ports_on"`
 	FilterProtos   *ebpf.Variable `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.Variable `ebpf:"filter_protos_on"`
+	ResolveEnabled *ebpf.Variable `ebpf:"resolve_enabled"`
 }
 
 // dropPrograms contains all programs after they have been loaded into the kernel.

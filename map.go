@@ -7,11 +7,15 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log"
+	"net/netip"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -47,12 +51,22 @@ var (
 	// Per-flow annotation maps, set by run for the modes that write them
 	// (nil otherwise), and their per-read snapshots. flow_app_proto is
 	// passed to listMap instead, for historical reasons.
-	flowRTTMap, flowDNSMap, natMap *ebpf.Map
+	flowRTTMap, flowDNSMap, natMap, connFailMap, flowFirstMap, flowRoleMap *ebpf.Map
 
 	appProtoSnap flowSnapshot[tcFlowkey, uint8]
 	rttSnap      flowSnapshot[tcFlowkey, uint32]
 	dnsSnap      flowSnapshot[tcFlowkey, tcDnsinfo]
 	natSnap      flowSnapshot[natFlowkey, natNatval]
+	connFailSnap flowSnapshot[tcFlowkey, kprobeConnfail]
+	firstSnap    flowSnapshot[tcStatkey, uint32]
+	roleSnap     flowSnapshot[tcFlowkey, uint8]
+
+	// clockNow is the instant of the current listMap read; see flowClock.
+	clockNow flowClock
+
+	// connFailHit collects the conn_fail keys a counted row claimed, so
+	// appendConnFails adds rows only for the rest.
+	connFailHit = map[tcFlowkey]struct{}{}
 
 	// listMapMu serializes listMap: it fills the package-level snapshots
 	// above, and the TUI or CLI reader can race a --metrics scrape.
@@ -152,6 +166,7 @@ func sumPerCPUValue(perCPU []tcStatvalue) tcStatvalue {
 		sum.Packets += perCPU[i].Packets
 		sum.Bytes += perCPU[i].Bytes
 		sum.TcpFlags |= perCPU[i].TcpFlags
+		sum.LastSeen = max(sum.LastSeen, perCPU[i].LastSeen)
 	}
 
 	return sum
@@ -214,13 +229,63 @@ func listMap(m *ebpf.Map, l7 *ebpf.Map, start time.Time, buf []statEntry) ([]sta
 	rttSnap.read(flowRTTMap)
 	dnsSnap.read(flowDNSMap)
 	natSnap.read(natMap)
+	connFailSnap.read(connFailMap)
+	firstSnap.read(flowFirstMap)
+	roleSnap.read(flowRoleMap)
+	clear(connFailHit)
+
+	clockNow = readFlowClock()
+
+	var (
+		stats []statEntry
+		err   error
+	)
 
 	if haveBatchMapSupport {
-		return listMapBatch(m, appProtoByFlow, start, buf)
+		stats, err = listMapBatch(m, appProtoByFlow, start, buf)
+	} else {
+		// Iterator fallback; may abort on LRU per-CPU churn.
+		stats, err = listMapIterate(m, appProtoByFlow, start, buf)
 	}
 
-	// Iterator fallback; may abort on LRU per-CPU churn.
-	return listMapIterate(m, appProtoByFlow, start, buf)
+	stats = appendConnFails(stats)
+	inferRoles(stats)
+
+	return stats, err
+}
+
+// appendConnFails adds a row for every failed connection no counted flow
+// claimed: a refused or timed-out connect sends nothing KProbes counts.
+func appendConnFails(stats []statEntry) []statEntry {
+	for k, cf := range connFailSnap.m {
+		if _, ok := connFailHit[k]; ok {
+			continue
+		}
+
+		e := statEntry{
+			SrcIP:     bytesToAddr(k.Srcip.In6U.U6Addr8),
+			DstIP:     bytesToAddr(k.Dstip.In6U.U6Addr8),
+			Proto:     protoToString(k.Proto),
+			Dir:       dirToString(cf.Dir),
+			Netns:     cf.Netns,
+			NetnsName: netnsNames[cf.Netns],
+			SrcPort:   k.SrcPort,
+			DstPort:   k.DstPort,
+			ConnFail:  connFailName(cf.Reason),
+		}
+		nameHosts(&e)
+
+		stats = append(stats, e)
+	}
+
+	return stats
+}
+
+// nameHosts fills in the --resolve names of e's addresses.
+func nameHosts(e *statEntry) {
+	if resolving {
+		e.SrcHost, e.DstHost = hostNames.get(e.SrcIP), hostNames.get(e.DstIP)
+	}
 }
 
 // listMapBatch lists all the entries in the given ebpf.Map, converting the
@@ -357,6 +422,10 @@ func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow 
 		cgroupID:  key.Cgroupid,
 	}
 
+	if ifaceNames != nil { // TC/XDP: the netns slot is the interface index
+		e.Iface, e.Netns, e.NetnsName = ifaceName(key.Netns), 0, ""
+	}
+
 	if key.Proto == protoL2Num {
 		e.SrcMAC = macFromKey(key.Srcip.In6U.U6Addr8)
 		e.DstMAC = macFromKey(key.Dstip.In6U.U6Addr8)
@@ -364,6 +433,9 @@ func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow 
 		e.SrcIP = bytesToAddr(key.Srcip.In6U.U6Addr8)
 		e.DstIP = bytesToAddr(key.Dstip.In6U.U6Addr8)
 	}
+
+	nameHosts(&e)
+	clockNow.stamp(&e, firstSnap.m[key], val.LastSeen)
 
 	stats = append(stats, e)
 
@@ -390,6 +462,17 @@ func annotate(e *statEntry, fk, rev tcFlowkey) {
 		}
 	}
 
+	for _, k := range [...]tcFlowkey{fk, rev} {
+		if cf, ok := connFailSnap.m[k]; ok {
+			e.ConnFail = connFailName(cf.Reason)
+			connFailHit[k] = struct{}{}
+
+			break
+		}
+	}
+
+	e.Role = flowRole(fk, rev)
+
 	if v, ok := natSnap.m[natFlowkey(fk)]; ok {
 		e.NatSrcIP, e.NatDstIP = bytesToAddr(v.Srcip.In6U.U6Addr8), bytesToAddr(v.Dstip.In6U.U6Addr8)
 		e.NatSrcPort, e.NatDstPort = v.SrcPort, v.DstPort
@@ -398,6 +481,159 @@ func annotate(e *statEntry, fk, rev tcFlowkey) {
 		e.NatSrcIP, e.NatDstIP = bytesToAddr(v.Dstip.In6U.U6Addr8), bytesToAddr(v.Srcip.In6U.U6Addr8)
 		e.NatSrcPort, e.NatDstPort = v.DstPort, v.SrcPort
 	}
+}
+
+const (
+	roleClient = "client"
+	roleServer = "server"
+
+	bpfRoleClient = 1 // ROLE_CLIENT in bpf/kprobe.bpf.c
+	bpfRoleServer = 2 // ROLE_SERVER
+
+	protoUDPNum = 17
+	ianaDynamic = 49152 // IANA dynamic ports start; other OSes' ephemeral range
+)
+
+// flowRole names what the source end of flow fk is. flow_role (KProbes)
+// is keyed local → remote, so a hit on rev means the source is the remote
+// end, of the opposite role. Otherwise, for TCP/UDP: the end on an
+// ephemeral port is the client.
+func flowRole(fk, rev tcFlowkey) string {
+	if r, ok := roleSnap.m[fk]; ok {
+		return bpfRoleName(r, false)
+	}
+
+	if r, ok := roleSnap.m[rev]; ok {
+		return bpfRoleName(r, true)
+	}
+
+	if fk.Proto != protoTCPNum && fk.Proto != protoUDPNum {
+		return ""
+	}
+
+	switch src, dst := ephemeralPort(fk.SrcPort), ephemeralPort(fk.DstPort); {
+	case src && !dst:
+		return roleClient
+	case dst && !src:
+		return roleServer
+	}
+
+	return ""
+}
+
+func bpfRoleName(r uint8, flip bool) string {
+	if r != bpfRoleClient && r != bpfRoleServer {
+		return ""
+	}
+
+	if (r == bpfRoleClient) != flip {
+		return roleClient
+	}
+
+	return roleServer
+}
+
+// inferRoles settles the TCP/UDP rows flowRole left open by fan-in: a
+// listening endpoint recurs across flows, a client's ephemeral one does
+// not. It matters where the ephemeral range spans nearly every port
+// (1024-65535 is common), so the port test cannot tell the ends apart.
+// ponytail: one-connection pairs stay unknown; a long capture fixes most.
+func inferRoles(stats []statEntry) {
+	ports := func(e *statEntry) bool {
+		return e.Proto == protoTCP || e.Proto == protoUDP || e.Proto == protoRetx
+	}
+
+	seen := make(map[netip.AddrPort]int)
+
+	for i := range stats {
+		if e := &stats[i]; ports(e) {
+			seen[netip.AddrPortFrom(e.SrcIP, e.SrcPort)]++
+			seen[netip.AddrPortFrom(e.DstIP, e.DstPort)]++
+		}
+	}
+
+	for i := range stats {
+		e := &stats[i]
+		if e.Role != "" || !ports(e) {
+			continue
+		}
+
+		switch src, dst := seen[netip.AddrPortFrom(e.SrcIP, e.SrcPort)], seen[netip.AddrPortFrom(e.DstIP, e.DstPort)]; {
+		case src > dst:
+			e.Role = roleServer
+		case dst > src:
+			e.Role = roleClient
+		}
+	}
+}
+
+// ephemeralPort reports whether p is in this host's ephemeral range
+// (ip_local_port_range), or IANA's dynamic range, which other OSes use.
+// ponytail: one host's range stands in for every peer's; a peer on a custom range is misread.
+func ephemeralPort(p uint16) bool {
+	lo, hi := localPortRange()
+
+	return p >= lo && p <= hi || p >= ianaDynamic
+}
+
+var localPortRange = sync.OnceValues(func() (uint16, uint16) {
+	const defLo, defHi = 32768, 60999 // the kernel default
+
+	b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
+	if err != nil {
+		return defLo, defHi
+	}
+
+	var lo, hi uint16
+
+	_, err = fmt.Sscan(string(b), &lo, &hi)
+	if err != nil || lo == 0 || lo > hi {
+		return defLo, defHi
+	}
+
+	return lo, hi
+})
+
+// flowClock pairs CLOCK_MONOTONIC, the clock of bpf_ktime_get_ns, with the
+// wall clock at one instant, to turn the kernel's per-flow seconds
+// (statvalue.last_seen, flow_first) into times. Zero when unreadable.
+type flowClock struct {
+	wall time.Time
+	mono time.Duration
+}
+
+func readFlowClock() flowClock {
+	var ts unix.Timespec
+	if unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts) != nil {
+		return flowClock{}
+	}
+
+	return flowClock{wall: time.Now(), mono: time.Duration(ts.Nano())}
+}
+
+// stamp sets e's FirstSeen/LastSeen, IdleSec and FlowBitrate from the
+// monotonic seconds first and last (0 = unknown). A time ahead of the clock
+// (a flow counted after the clock was read) counts as now.
+func (c flowClock) stamp(e *statEntry, first, last uint32) {
+	if c.mono == 0 || last == 0 {
+		return
+	}
+
+	at := func(sec uint32) time.Time {
+		ago := max(c.mono-time.Duration(sec)*time.Second, 0)
+
+		return c.wall.Add(-ago).Truncate(time.Second)
+	}
+
+	e.LastSeen = at(last)
+	e.IdleSec = uint32(max(c.mono/time.Second-time.Duration(last), 0)) //nolint:gosec // bounded by uint32 seconds
+
+	if first == 0 || first > last {
+		return
+	}
+
+	e.FirstSeen = at(first)
+	e.FlowBitrate = bitsPerByte * float64(e.Bytes) / float64(max(last-first, 1))
 }
 
 // lookupEither returns m[fk], else m[rev].

@@ -30,7 +30,7 @@ var (
 	ifname, xdpMode, useCGroup, aggregateBy, exitOver, exitOverPPS             *string
 	filterHost, filterPort, filterProto, filterNetns, filterMark, metricsAddr  *string
 	jsonOutput, version, help, useXDP, useKProbes, enableTUI, noARP, aggregate *bool
-	useDrops, trackNAT                                                         *bool
+	useDrops, trackNAT, resolveFlag, bpfStats                                  *bool
 	timeout, refresh, interval                                                 *time.Duration
 	maxEntries, topN                                                           *uint
 	xdpAttachFlags                                                             link.XDPAttachFlags
@@ -43,6 +43,9 @@ var (
 	// dropsView is *useDrops, as a plain bool so that row decoding and
 	// rendering work without parsed flags (tests).
 	dropsView bool
+
+	// resolving: --resolve, and rows to put the names on (not a bare total).
+	resolving bool
 )
 
 // envVarPrefix namespaces flag environment variables: --max-entries is read
@@ -97,6 +100,8 @@ func parseFlags() {
 	filterNetns = fs.StringLong("netns", "",
 		"only count these comma-separated network namespaces: /run/netns names, inode numbers or "+
 			"/proc/PID/ns/net paths (--kprobes, --cgroup, --drops)")
+	resolveFlag = fs.BoolLong("resolve", "name hosts from the DNS answers and TLS SNI seen in the captured traffic (no lookups are made)")
+	bpfStats = fs.BoolLong("bpf-stats", "report the run time of pktstat-bpf's own eBPF programs at exit and under --metrics (kernel 5.8+)")
 	trackNAT = fs.BoolLong("nat", "annotate flows with their NAT translation (kprobe on nf_nat_manip_pkt; needs the nf_nat module)")
 	metricsAddr = fs.StringLong("metrics", "",
 		"serve Prometheus metrics at http://ADDR/metrics, e.g. :9090 (per-group series with --aggregate-by)")
@@ -223,6 +228,8 @@ func parseFlags() {
 		*exitOverPPS = ""
 		*interval = 0
 	}
+
+	resolving = *resolveFlag && !aggregateTotalsOnly()
 }
 
 // validateModeFlags rejects filters the selected capture mode cannot apply

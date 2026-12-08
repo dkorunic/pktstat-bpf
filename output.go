@@ -297,6 +297,21 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 			sb.Write(addrBuf)
 		}
 
+		if v.SrcHost != "" {
+			sb.WriteString(", srcHost: ")
+			sb.WriteString(v.SrcHost)
+		}
+
+		if v.DstHost != "" {
+			sb.WriteString(", dstHost: ")
+			sb.WriteString(v.DstHost)
+		}
+
+		if v.ConnFail != "" {
+			sb.WriteString(", connFail: ")
+			sb.WriteString(v.ConnFail)
+		}
+
 		if v.NatSrcIP.IsValid() {
 			sb.WriteString(", nat: ")
 			addrBuf = netip.AddrPortFrom(v.NatSrcIP, v.NatSrcPort).AppendTo(addrBuf[:0])
@@ -322,16 +337,25 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 			}
 		}
 
-		// Our own namespace is the common case; only others are worth a field.
-		if v.Netns != 0 && v.Netns != selfNetns {
-			sb.WriteString(", netns: ")
-			sb.WriteString(netnsLabel(v))
-		}
-
+		writeWhere(&sb, v)
 		sb.WriteByte('\n')
 	}
 
 	return sb.String()
+}
+
+// writeWhere appends where a row was counted, when that is not implied:
+// the interface when --iface named several, a namespace other than ours.
+func writeWhere(sb *strings.Builder, v statEntry) {
+	if v.Iface != "" && len(ifaceNames) > 1 {
+		sb.WriteString(", iface: ")
+		sb.WriteString(v.Iface)
+	}
+
+	if v.Netns != 0 && v.Netns != selfNetns {
+		sb.WriteString(", netns: ")
+		sb.WriteString(netnsLabel(v))
+	}
 }
 
 // outputJSON encodes m as a JSON array to os.Stdout. The encoder is built
@@ -365,6 +389,7 @@ func (e *statEntry) MarshalJSON() ([]byte, error) {
 		*alias
 
 		SPI      *uint32 `json:"spi,omitempty"`
+		IdleSec  *uint32 `json:"idleSec,omitempty"`
 		GREFlags *uint16 `json:"greFlags,omitempty"`
 		ARPOp    string  `json:"arpOp,omitempty"`
 		L2Type   string  `json:"l2Type,omitempty"`
@@ -375,6 +400,10 @@ func (e *statEntry) MarshalJSON() ([]byte, error) {
 	}
 
 	ext := extended{alias: (*alias)(e), TCPFlags: tcpFlagsString(e.TCPFlags)}
+
+	if !e.LastSeen.IsZero() {
+		ext.IdleSec = &e.IdleSec
+	}
 
 	switch e.Proto {
 	case protoESP, protoAH:
@@ -586,6 +615,9 @@ var aggKeyFuncs = map[string]func(statEntry) string{
 	"dstport":   func(e statEntry) string { return portKey(e.Proto, e.DstPort) },
 	"srcnet":    func(e statEntry) string { return netKey(e.SrcIP) },
 	"dstnet":    func(e statEntry) string { return netKey(e.DstIP) },
+	"srchost":   func(e statEntry) string { return cmp.Or(e.SrcHost, endpoint(e.SrcIP, e.SrcMAC)) },
+	"dsthost":   func(e statEntry) string { return cmp.Or(e.DstHost, endpoint(e.DstIP, e.DstMAC)) },
+	"connfail":  func(e statEntry) string { return e.ConnFail },
 	"pair":      func(e statEntry) string { return endpoint(e.SrcIP, e.SrcMAC) + " -> " + endpoint(e.DstIP, e.DstMAC) },
 	"dir":       func(e statEntry) string { return e.Dir },
 	"pod":       func(e statEntry) string { return podFromCgroup(e.CGroup) },
@@ -594,6 +626,21 @@ var aggKeyFuncs = map[string]func(statEntry) string{
 	"container": func(e statEntry) string { return containerFromCgroup(e.CGroup) },
 	"tcpflags":  func(e statEntry) string { return tcpFlagsString(e.TCPFlags) },
 	"dnsrcode":  func(e statEntry) string { return e.DNSRcode },
+	"service":   serviceKey,
+	"iface":     func(e statEntry) string { return e.Iface },
+}
+
+// serviceKey is the server end of a row ("addr:port/proto") by its Role;
+// rows of unknown role group under aggUnknown.
+func serviceKey(e statEntry) string {
+	switch e.Role {
+	case roleServer:
+		return netip.AddrPortFrom(e.SrcIP, e.SrcPort).String() + "/" + e.Proto
+	case roleClient:
+		return netip.AddrPortFrom(e.DstIP, e.DstPort).String() + "/" + e.Proto
+	}
+
+	return ""
 }
 
 // Kubernetes and container runtimes encode identity in the cgroup path, for
@@ -1048,6 +1095,7 @@ type flowID struct {
 	Dir      string
 	Comm     string
 	Reason   string
+	Iface    string
 	CGroupID uint64
 	Netns    uint32
 	Pid      int32
@@ -1076,27 +1124,37 @@ func flowDeltas(rows []statEntry, prev *map[flowID]flowCounters, dur float64, pa
 		maps.Copy(next, *prev)
 	}
 
+	n := 0
+
 	for i := range rows {
 		e := &rows[i]
 		id := flowID{
 			SrcIP: e.SrcIP, DstIP: e.DstIP, SrcMAC: e.SrcMAC, DstMAC: e.DstMAC, Proto: e.Proto, Dir: e.Dir, Comm: e.Comm,
 			CGroupID: e.cgroupID, Pid: e.Pid, SrcPort: e.SrcPort, DstPort: e.DstPort,
-			Reason: e.Reason, Netns: e.Netns,
+			Reason: e.Reason, Netns: e.Netns, Iface: e.Iface,
 		}
 		cur := flowCounters{bytes: e.Bytes, packets: e.Packets}
 		next[id] = cur
 
-		if p, ok := (*prev)[id]; ok && cur.bytes >= p.bytes && cur.packets >= p.packets {
+		p, seen := (*prev)[id]
+		if seen && cur.bytes >= p.bytes && cur.packets >= p.packets {
 			e.Bytes -= p.bytes
 			e.Packets -= p.packets
 		}
 
 		e.Bitrate = bitsPerByte * float64(e.Bytes) / dur
+
+		// Idle flows go; a failed connection (no packets, ever) is reported
+		// in the interval it first appears in.
+		if e.Packets != 0 || (e.ConnFail != "" && !seen) {
+			rows[n] = *e
+			n++
+		}
 	}
 
 	*prev = next
 
-	return slices.DeleteFunc(rows, func(e statEntry) bool { return e.Packets == 0 })
+	return rows[:n]
 }
 
 // protoSort and appProtoSort order rows by protocol name, busiest first

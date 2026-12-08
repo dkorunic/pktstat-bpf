@@ -37,6 +37,10 @@
 // header; only fragment 0 carries one.
 #define IP4_FRAG_OFFSET_MASK 0x1FFF // iphdr.frag_off low 13 bits (RFC 791)
 #define IP6_FRAG_OFFSET_MASK 0xFFF8 // frag hdr bits 15..3 (RFC 8200 §4.5)
+#define IP4_MF 0x2000               // iphdr.frag_off more-fragments bit
+#define IP6_MF 0x0001               // frag hdr M bit
+// Datagrams whose later fragments are still to come; see frag_ports.
+#define FRAG_MAX_ENTRIES 8192
 
 // ARP EtherType (RFC 826).
 #define ETH_P_ARP 0x0806
@@ -107,6 +111,21 @@
 // DNS tracking: server port, header size, and outstanding-query capacity.
 #define DNS_PORT 53
 #define DNS_HDR_LEN 12
+// --resolve: DNS messages are copied to userspace up to this many bytes.
+#define DNS_MSG_MAX 512
+// --resolve: a TLS ClientHello is copied up to this many bytes, for its SNI.
+// A post-quantum key share pushes a hello past one segment, so a SNI after
+// it (extension order is randomised by some clients) can fall past the cut.
+#define TLS_HELLO_MAX 2048
+#define TLS_HS_CLIENT_HELLO 1
+
+// dns_event.kind: what the copied bytes are.
+#define NAME_EV_DNS 0 // a DNS response message
+#define NAME_EV_TLS 1 // a TLS record holding a ClientHello
+
+// RTTs above this (µs) are discarded as junk rather than annotated.
+#define RTT_MAX_US (60 * 1000000U)
+
 #define DNS_PENDING_ENTRIES 16384
 
 #define likely(x) __builtin_expect(!!(x), 1)

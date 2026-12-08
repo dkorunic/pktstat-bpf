@@ -20,8 +20,9 @@ typedef struct statkey_t {
   __u16 dst_port;
   __u8 proto;
   __u8 dir; // DIR_IN / DIR_OUT; occupies former tail padding, size unchanged
-  // Network namespace inode (KProbes, cgroup, drops; 0 in TC/XDP, whose
-  // interface fixes it). Also in former tail padding: the key stays 72 bytes.
+  // Network namespace inode (KProbes, cgroup, drops). TC/XDP, whose
+  // interface fixes the namespace (--netns is rejected there), carry the
+  // interface index instead. Former tail padding: the key stays 72 bytes.
   __u32 netns;
 } statkey;
 // In the drops program `pid` carries the skb_drop_reason instead: kfree_skb
@@ -34,7 +35,10 @@ typedef struct statvalue_t {
   // CPU like the counters; userspace ORs the slots. 0 for KProbes, which
   // sees sockets rather than segments.
   __u8 tcp_flags;
-  __u8 _pad[7];
+  __u8 _pad[3];
+  // Seconds of CLOCK_MONOTONIC (bpf_ktime_get_ns) at this CPU's latest
+  // packet; userspace takes the max over CPUs. Unused in total_count.
+  __u32 last_seen;
 } statvalue;
 
 // Per-CPU slots avoid cross-CPU atomic contention; userspace sums on read.
@@ -55,6 +59,17 @@ struct {
   __type(key, __u32);
   __type(value, statvalue);
 } total_count SEC(".maps");
+
+// flow_first: CLOCK_MONOTONIC seconds at which update_val created the flow's
+// pkt_count entry. Written once per creation (BPF_ANY, so a flow evicted and
+// recreated restarts), hence not per-CPU. Its LRU evicts independently of
+// pkt_count; a row without an entry just reports no first-seen time.
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, MAX_ENTRIES);
+  __type(key, statkey);
+  __type(value, __u32);
+} flow_first SEC(".maps");
 
 // Patched at load time from --aggregate (grand total only; --aggregate-by
 // still needs the per-flow rows). When set, the verifier folds away every
@@ -239,6 +254,10 @@ static const __u8 ip4in6[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
 // before load; verifier folds the dispatch away when zero.
 volatile const __u8 arp_enabled = 1;
 
+// --resolve: copy DNS answers to userspace (dns_events), which learns
+// IP → name from their A/AAAA records. Off folds the emission away.
+volatile const __u8 resolve_enabled = 0;
+
 // ESP: 32-bit SPI split across src_port (high 16) / dst_port (low 16).
 static inline __attribute__((always_inline)) int
 parse_esp(void *transport, void *data_end, statkey *key) {
@@ -288,197 +307,7 @@ parse_ospf(void *transport, void *data_end, statkey *key) {
   return OK;
 }
 
-// CRC-16/DNP (reflected poly 0xA6BC) one nibble at a time.
-static const __u16 dnp3_crc_nib[16] = {
-    0x0000, 0xB26B, 0x29AF, 0x9BC4, 0x535E, 0xE135, 0x7AF1, 0xC89A,
-    0xA6BC, 0x14D7, 0x8F13, 0x3D78, 0xF5E2, 0x4789, 0xDC4D, 0x6E26,
-};
-
-// dnp3_crc is CRC-16/DNP (init 0, inverted) over a DNP3 link header's first
-// 8 bytes. Table-driven on purpose: the bitwise form's `poly & -(crc & 1)`
-// compiles to a jump per bit (BPF has no cmov), and 64 of them in a row
-// exhaust the verifier's 1M-instruction budget. Loads indexed by `& 0xF` add
-// no paths.
-static inline __attribute__((always_inline)) __u16 dnp3_crc(const __u8 *buf) {
-  __u16 crc = 0;
-#pragma unroll
-  for (int i = 0; i < 8; i++) {
-    crc ^= buf[i];
-    crc = (crc >> 4) ^ dnp3_crc_nib[crc & 0xF];
-    crc = (crc >> 4) ^ dnp3_crc_nib[crc & 0xF];
-  }
-  return ~crc;
-}
-
-// iec104_type_ok reports whether t is an ASDU type IEC 60870-5-101/104
-// defines (process info, system info and parameters, file transfer).
-static inline __attribute__((always_inline)) bool iec104_type_ok(__u8 t) {
-  return (t >= 1 && t <= 21) || (t >= 30 && t <= 40) || (t >= 45 && t <= 51) ||
-         (t >= 58 && t <= 64) || t == 70 || (t >= 100 && t <= 107) ||
-         (t >= 110 && t <= 113) || (t >= 120 && t <= 127);
-}
-
-// sniff_app_proto identifies HTTP, TLS, or QUIC from a pre-read L7 payload
-// prefix. Pure logic over a fixed-size buffer — no memory access, no map
-// calls. The caller is responsible for filling `buf` from packet payload
-// (direct access in TC/XDP/CGroup-SKB) or kernel skb (bpf_probe_read_kernel
-// in KProbes). Keep byte-identical with sniffAppProtoGo in sniff_test.go.
-static inline __attribute__((always_inline)) __u8
-sniff_app_proto(const __u8 *buf, __u32 peek_len, __u8 l4_proto) {
-  if (unlikely(peek_len < 5)) {
-    return APP_PROTO_UNKNOWN;
-  }
-
-  __u32 w = ((__u32)buf[0] << 24) | ((__u32)buf[1] << 16) |
-            ((__u32)buf[2] << 8) | (__u32)buf[3];
-  __u8 b4 = buf[4];
-
-  // DNP3 (TCP or UDP 20000): link header 05 64, length >= 5, and the
-  // CRC-16/DNP over its first 8 bytes stored LE at bytes 8-9.
-  if (peek_len >= L7_PEEK_LEN && buf[0] == 0x05 && buf[1] == 0x64 &&
-      buf[2] >= 5 &&
-      dnp3_crc(buf) == (__u16)(buf[8] | ((__u16)buf[9] << 8))) {
-    return APP_PROTO_DNP3;
-  }
-
-  if (l4_proto == IPPROTO_TCP) {
-    switch (w) {
-    case 0x47455420: // "GET "
-    case 0x50555420: // "PUT "
-    case 0x50524920: // "PRI "
-      return APP_PROTO_HTTP;
-    case 0x504F5354: // "POST"
-      if (b4 == ' ') return APP_PROTO_HTTP;
-      break;
-    case 0x48454144: // "HEAD"
-      if (b4 == ' ') return APP_PROTO_HTTP;
-      break;
-    case 0x4F505449: // "OPTI"
-      if (b4 == 'O') return APP_PROTO_HTTP;
-      break;
-    case 0x44454C45: // "DELE"
-      if (b4 == 'T') return APP_PROTO_HTTP;
-      break;
-    case 0x50415443: // "PATC"
-      if (b4 == 'H') return APP_PROTO_HTTP;
-      break;
-    case 0x434F4E4E: // "CONN"
-      if (b4 == 'E') return APP_PROTO_HTTP;
-      break;
-    case 0x54524143: // "TRAC"
-      if (b4 == 'E') return APP_PROTO_HTTP;
-      break;
-    case 0x48545450: // "HTTP"
-      if (b4 == '/') return APP_PROTO_HTTP;
-      break;
-    case 0x5353482D: // "SSH-" — SSH version banner (SSH-2.0-*, SSH-1.5-*, …)
-      return APP_PROTO_SSH;
-    }
-
-    // TLS record: type ∈ {0x14..0x17}, major=0x03, minor ∈ {0x00..0x04}.
-    if ((buf[0] == 0x14 || buf[0] == 0x15 || buf[0] == 0x16 ||
-         buf[0] == 0x17) &&
-        buf[1] == 0x03 && buf[2] <= 0x04) {
-      return APP_PROTO_TLS;
-    }
-
-    // TPKT v3 (03 00) + COTP CR/CC (E0/D0) at byte 5: RDP or ISO-on-TCP.
-    // Byte 11 is the first COTP parameter: S7comm and IEC 61850 MMS open
-    // with TPDU-size / TSAP params (C0/C1/C2); RDP with a cookie ('C'),
-    // rdpNegReq/Rsp (01..03) or none. Needs the full peek to tell them apart.
-    if (buf[0] == 0x03 && buf[1] == 0x00 && peek_len >= L7_PEEK_LEN &&
-        (buf[5] == 0xE0 || buf[5] == 0xD0)) {
-      return (buf[11] >= 0xC0 && buf[11] <= 0xC2) ? APP_PROTO_ISOTSAP
-                                                  : APP_PROTO_RDP;
-    }
-
-    // TPKT + COTP DT (02 F0 80) carrying S7comm (0x32, ROSCTR 1/2/3/7) or
-    // S7comm-plus (0x72, version 1..3): PLC sessions live for days, so they
-    // are usually first seen mid-stream, long after the CR.
-    if (buf[0] == 0x03 && buf[1] == 0x00 && peek_len >= L7_PEEK_LEN &&
-        buf[4] == 0x02 && buf[5] == 0xF0 && buf[6] == 0x80 &&
-        ((buf[7] == 0x32 &&
-          (buf[8] == 1 || buf[8] == 2 || buf[8] == 3 || buf[8] == 7)) ||
-         (buf[7] == 0x72 && buf[8] >= 1 && buf[8] <= 3))) {
-      return APP_PROTO_ISOTSAP;
-    }
-
-    // Memcached binary: magic 0x80/0x81, opcode <= 0x26 (std+SASL), data_type=0.
-    if (peek_len >= 6 && (buf[0] == 0x80 || buf[0] == 0x81) &&
-        buf[1] <= 0x26 && buf[5] == 0x00) {
-      return APP_PROTO_MEMCACHED;
-    }
-
-    if (peek_len >= 8) {
-      __u32 w2 = ((__u32)buf[4] << 24) | ((__u32)buf[5] << 16) |
-                 ((__u32)buf[6] << 8) | (__u32)buf[7];
-
-      // PostgreSQL: bytes[4:8] = v3.0 magic + len in [8, 16MiB), or SSL/GSS magic.
-      if ((w2 == 0x00030000 && w > 7 && w < 0x01000000) ||
-          w2 == 0x04D2162F || w2 == 0x04D2162E) {
-        return APP_PROTO_POSTGRES;
-      }
-
-      // OPC UA binary: message type + chunk type ('F' final; MSG may also
-      // be 'C'ontinued / 'A'borted) + LE u32 chunk size in [8, 16 MiB).
-      __u32 t3 = w >> 8;
-      __u32 sz = (__u32)b4 | ((__u32)buf[5] << 8) | ((__u32)buf[6] << 16);
-      if (buf[7] == 0 && sz >= 8 &&
-          (((t3 == 0x48454C || t3 == 0x41434B || t3 == 0x4F504E ||
-             t3 == 0x434C4F || t3 == 0x455252 || t3 == 0x524845) &&
-            buf[3] == 'F') || // HEL ACK OPN CLO ERR RHE
-           (t3 == 0x4D5347 && // MSG
-            (buf[3] == 'F' || buf[3] == 'C' || buf[3] == 'A')))) {
-        return APP_PROTO_OPCUA;
-      }
-
-      // IEC 60870-5-104 I-frame: start 0x68, APDU length 10..253, I-format
-      // control (bit 0 of octets 1 and 3 clear), a defined ASDU type, a
-      // non-zero object count and cause of transmission 1..47. U/S frames
-      // are 6 bytes, under the short peek, so only I-frames are seen.
-      if (peek_len >= L7_PEEK_LEN && buf[0] == 0x68 && buf[1] >= 10 &&
-          buf[1] <= 253 && !(buf[2] & 1) && !(b4 & 1) &&
-          iec104_type_ok(buf[6]) && (buf[7] & 0x7F) && (buf[8] & 0x3F) >= 1 &&
-          (buf[8] & 0x3F) <= 47) {
-        return APP_PROTO_IEC104;
-      }
-
-      // MQTT CONNECT: 0x10 + rem-len<128 + name "MQTT" (v3.1.1/5.0) or "MQIsdp" (v3.1).
-      if (buf[0] == 0x10 && (buf[1] & 0x80) == 0 && buf[2] == 0x00 &&
-          b4 == 'M' && buf[5] == 'Q' &&
-          ((buf[3] == 0x04 && buf[6] == 'T' && buf[7] == 'T') ||
-           (buf[3] == 0x06 && buf[6] == 'I' && buf[7] == 's' && peek_len > 10 && buf[10] == 0x03))) {
-        return APP_PROTO_MQTT;
-      }
-    }
-  }
-
-  if (l4_proto == IPPROTO_UDP) {
-    // DTLS record: TLS content types, major=0xFE, minor=0xFF (1.0) or 0xFD (1.2).
-    if ((buf[0] == 0x14 || buf[0] == 0x15 || buf[0] == 0x16 ||
-         buf[0] == 0x17) &&
-        buf[1] == 0xFE && (buf[2] == 0xFF || buf[2] == 0xFD)) {
-      return APP_PROTO_TLS;
-    }
-
-    // QUIC long header form (bit 7) + RFC 9000 fixed bit (bit 6).
-    if ((buf[0] & 0xC0) == 0xC0) {
-      __u32 v = ((__u32)buf[1] << 24) | ((__u32)buf[2] << 16) |
-                ((__u32)buf[3] << 8) | (__u32)buf[4];
-      // v=1 QUICv1, 0x6B3343CF QUICv2, 0 = version-negotiation sentinel.
-      if (v == 0x00000001 || v == 0x6B3343CF || v == 0x00000000) {
-        return APP_PROTO_QUIC;
-      }
-    }
-
-    // WireGuard: LE type 1/2/3 (handshake/response/cookie); type 4 excluded.
-    if (w == 0x01000000 || w == 0x02000000 || w == 0x03000000) {
-      return APP_PROTO_WIREGUARD;
-    }
-  }
-
-  return APP_PROTO_UNKNOWN;
-}
+#include "sniff.h"
 
 // l7_flowkey builds the flow_app_proto key for `key` and reports whether the
 // flow still needs sniffing: not under --aggregate, not filtered out, and
@@ -509,15 +338,21 @@ l7_flowkey(const statkey *key, flowkey *fk) {
 // l7_store sniffs buf and caches the verdict. A short peek (< L7_PEEK_LEN)
 // can confirm a signature but cannot rule one out, so its UNKNOWN is not
 // cached: under BPF_NOEXIST the first write wins for the flow's lifetime.
-static inline __attribute__((always_inline)) void
+//
+// Returns true when, under --resolve, this call cached the flow and buf
+// opens a TLS ClientHello: the caller then copies the hello out for its
+// SNI. The first-write test makes that once per flow.
+static inline __attribute__((always_inline)) bool
 l7_store(const flowkey *fk, const __u8 *buf, __u32 peek_len, __u8 l4_proto) {
   __u8 app = sniff_app_proto(buf, peek_len, l4_proto);
   if (peek_len < L7_PEEK_LEN && app == APP_PROTO_UNKNOWN) {
-    return;
+    return false;
   }
 
   // BPF_NOEXIST is safe: concurrent writers for one flow agree.
-  bpf_map_update_elem(&flow_app_proto, fk, &app, BPF_NOEXIST);
+  return bpf_map_update_elem(&flow_app_proto, fk, &app, BPF_NOEXIST) == 0 &&
+         resolve_enabled && app == APP_PROTO_TLS && buf[0] == 0x16 &&
+         buf[5] == TLS_HS_CLIENT_HELLO;
 }
 
 // flowkey_of copies key's 5-tuple; the pad must stay zero (byte-wise keys).
@@ -553,7 +388,9 @@ struct {
 // kernel has no sample yet. In-place store on a hit avoids an LRU update.
 static inline __attribute__((always_inline)) void
 rtt_store(const statkey *key, __u32 srtt_us) {
-  if (srtt_us == 0 || !annotate_ok(key)) {
+  // Over a minute is no real path's RTT but a socket that never measured
+  // one; better no annotation than a junk one.
+  if (srtt_us == 0 || srtt_us > RTT_MAX_US || !annotate_ok(key)) {
     return;
   }
 
@@ -606,6 +443,36 @@ struct {
   __type(key, flowkey);
   __type(value, dnsinfo);
 } flow_dns SEC(".maps");
+
+// dns_events carries DNS responses with answers to userspace: a dns_event,
+// then bytes in which the message starts at off and runs for len. Packet
+// programs append the packet itself through the perf ctx-length flag, so
+// off is the payload's offset in it; KProbes copies the message (off 0).
+struct {
+  __uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
+  __uint(key_size, sizeof(__u32));
+  __uint(value_size, sizeof(__u32));
+} dns_events SEC(".maps");
+
+// Shared with TLS ClientHellos (kind NAME_EV_TLS), whose SNI names addr,
+// the server the hello was sent to; DNS answers carry their own addresses.
+typedef struct dns_event_t {
+  __u32 off;
+  __u16 len;
+  __u8 kind;
+  __u8 _pad;
+  struct in6_addr addr;
+} dns_event;
+
+// dns_has_answers: a server's (port 53 source) successful standard-query
+// response carrying at least one answer record — the only kind worth naming
+// hosts from.
+static inline __attribute__((always_inline)) bool
+dns_has_answers(const statkey *key, const __u8 *hdr) {
+  return resolve_enabled && key->src_port == DNS_PORT && (hdr[2] & 0x80) &&
+         ((hdr[2] >> 3) & 0x0f) == 0 && (hdr[3] & 0x0f) == 0 &&
+         (hdr[6] | hdr[7]) != 0;
+}
 
 // dns_track handles one DNS message given its 12-byte header. Orientation
 // comes from the ports, not the direction: the port-53 end is the server.
@@ -681,6 +548,7 @@ static __attribute__((noinline)) void dns_track(const statkey *key,
 // netns goes into the key before the L7/DNS hooks run, so a --netns filter
 // sees it there too; tcp_flags carries the parsed flags out to update_val.
 typedef struct pkt_ctx_t {
+  void *ctx; // the program's own context (skb or xdp_md), for perf output
   struct __sk_buff *skb;
   void *data;
   __u32 netns;
@@ -712,10 +580,24 @@ dns_peek(const pkt_ctx *pc, void *transport, void *data_end, __u32 l4_len,
     return;
   }
 
+  void *msg = transport + sizeof(struct udphdr);
   __u8 hdr[DNS_HDR_LEN];
-  if (peek_payload(pc, transport + sizeof(struct udphdr), data_end, hdr,
-                   DNS_HDR_LEN)) {
-    dns_track(key, hdr);
+  if (!peek_payload(pc, msg, data_end, hdr, DNS_HDR_LEN)) {
+    return;
+  }
+  dns_track(key, hdr);
+
+  // Before any filter: --resolve names the flows a filter keeps, so it
+  // needs DNS answers the filter would drop.
+  if (dns_has_answers(key, hdr)) {
+    __u32 len = l4_len - sizeof(struct udphdr);
+    if (len > DNS_MSG_MAX) {
+      len = DNS_MSG_MAX;
+    }
+    dns_event ev = {.off = (__u32)(msg - pc->data), .len = (__u16)len};
+    __u64 cap = (__u64)ev.off + len;
+    bpf_perf_event_output(pc->ctx, &dns_events, BPF_F_CURRENT_CPU | (cap << 32),
+                          &ev, sizeof(ev));
   }
 }
 
@@ -791,7 +673,22 @@ detect_and_cache_l7(const pkt_ctx *pc, void *transport, void *data_end,
     return;
   }
 
-  l7_store(&fk, buf, full ? L7_PEEK_LEN : L7_SHORT_PEEK_LEN, l4_proto);
+  if (l7_store(&fk, buf, full ? L7_PEEK_LEN : L7_SHORT_PEEK_LEN, l4_proto) &&
+      l4_proto == IPPROTO_TCP) {
+    // The ClientHello goes out with the packet itself (perf ctx-length
+    // flag), as DNS answers do; addr is the server it was sent to.
+    __u32 len = l4_len - l4_hdr_len;
+    if (len > TLS_HELLO_MAX) {
+      len = TLS_HELLO_MAX;
+    }
+    dns_event ev = {.off = (__u32)(payload - pc->data),
+                    .len = (__u16)len,
+                    .kind = NAME_EV_TLS,
+                    .addr = key->dstip};
+    __u64 cap = (__u64)ev.off + len;
+    bpf_perf_event_output(pc->ctx, &dns_events, BPF_F_CURRENT_CPU | (cap << 32),
+                          &ev, sizeof(ev));
+  }
 }
 
 // detect_and_cache_l7_skb is the skb-form counterpart for KProbes. Reads the
@@ -991,6 +888,66 @@ parse_arp(void *l3, void *data_end, statkey *key) {
   return true;
 }
 
+// frag_ports: the L4 ports of a fragmented datagram, from its first
+// fragment, keyed by what every fragment carries (addresses, IP id,
+// protocol), so later fragments count under the datagram's flow instead
+// of a port-less row. Fragments that overtake the first one still land
+// there. Fixed size, not --max-entries: it holds only datagrams in flight.
+typedef struct fragkey_t {
+  struct in6_addr srcip;
+  struct in6_addr dstip;
+  __u32 id;
+  __u8 proto;
+  __u8 _pad[3];
+} fragkey;
+
+typedef struct fragports_t {
+  __u16 src_port;
+  __u16 dst_port;
+} fragports;
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, FRAG_MAX_ENTRIES);
+  __type(key, fragkey);
+  __type(value, fragports);
+} frag_ports SEC(".maps");
+
+static inline __attribute__((always_inline)) void
+fragkey_of(const statkey *key, __u32 id, fragkey *fk) {
+  __builtin_memset(fk, 0, sizeof(*fk));
+  fk->srcip = key->srcip;
+  fk->dstip = key->dstip;
+  fk->id = id;
+  fk->proto = key->proto;
+}
+
+// frag_save records key's ports for the rest of datagram id.
+static __attribute__((noinline)) void frag_save(const statkey *key, __u32 id) {
+  if (aggregate_only) {
+    return;
+  }
+  fragkey fk;
+  fragkey_of(key, id, &fk);
+  fragports fp = {.src_port = key->src_port, .dst_port = key->dst_port};
+  bpf_map_update_elem(&frag_ports, &fk, &fp, BPF_ANY);
+}
+
+// frag_restore gives a non-first fragment its datagram's ports. The entry
+// stays: there may be more fragments, and the LRU reclaims it.
+static __attribute__((noinline)) void frag_restore(statkey *key, __u32 id) {
+  if (aggregate_only) {
+    return;
+  }
+  fragkey fk;
+  fragkey_of(key, id, &fk);
+  fragports *fp = bpf_map_lookup_elem(&frag_ports, &fk);
+  if (fp) {
+    key->src_port = fp->src_port;
+    key->dst_port = fp->dst_port;
+  }
+}
+
 static inline __attribute__((always_inline)) int
 process_ip4(pkt_ctx *pc, struct iphdr *ip4, void *data_end,
             statkey *key) {
@@ -1020,8 +977,11 @@ process_ip4(pkt_ctx *pc, struct iphdr *ip4, void *data_end,
   key->proto = ip4->protocol;
 
   // Non-first fragment: no L4 header to decode. OK rather than NOK so the
-  // bytes still count, under a {src, dst, proto, 0, 0} row of their own.
-  if (unlikely((bpf_ntohs(ip4->frag_off) & IP4_FRAG_OFFSET_MASK) != 0)) {
+  // bytes still count, under the ports its first fragment left in
+  // frag_ports, or a {src, dst, proto, 0, 0} row when that is unknown.
+  __u16 frag_off = bpf_ntohs(ip4->frag_off);
+  if (unlikely((frag_off & IP4_FRAG_OFFSET_MASK) != 0)) {
+    frag_restore(key, bpf_ntohs(ip4->id));
     return OK;
   }
 
@@ -1071,6 +1031,10 @@ process_ip4(pkt_ctx *pc, struct iphdr *ip4, void *data_end,
     CASE_PARSE(IPPROTO_OSPF, parse_ospf)
   }
 
+  if (unlikely(frag_off & IP4_MF)) {
+    frag_save(key, bpf_ntohs(ip4->id));
+  }
+
   return OK;
 }
 
@@ -1089,7 +1053,8 @@ process_ip6(pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
   __u8 nexthdr = ip6->nexthdr;
   void *transport = (void *)ip6 + sizeof(*ip6);
   __u32 ext_len = 0; // extension-header bytes walked, for l4_len
-  bool non_first_frag = false;
+  bool non_first_frag = false, first_frag = false;
+  __u32 frag_id = 0;
 
   // Cap at 2: deeper chains attribute to the last ext header (intentional).
 #pragma unroll 2
@@ -1106,7 +1071,10 @@ process_ip6(pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
                        (__u16)((__u8 *)transport)[3];
       if (frag_off & IP6_FRAG_OFFSET_MASK) {
         non_first_frag = true;
+      } else if (frag_off & IP6_MF) {
+        first_frag = true;
       }
+      frag_id = *(__u32 *)(transport + 4); // network order; only an id
       nexthdr = ((__u8 *)transport)[0];
       transport += 8;
       ext_len += 8;
@@ -1128,6 +1096,7 @@ process_ip6(pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
   key->proto = nexthdr;
 
   if (unlikely(non_first_frag)) {
+    frag_restore(key, frag_id);
     return OK;
   }
 
@@ -1176,6 +1145,10 @@ process_ip6(pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
     CASE_PARSE(IPPROTO_OSPF, parse_ospf)
   }
 
+  if (unlikely(first_frag)) {
+    frag_save(key, frag_id);
+  }
+
   return OK;
 }
 
@@ -1205,25 +1178,33 @@ update_val_flags(statkey *key, size_t size, __u8 tcp_flags) {
     return;
   }
 
+  __u32 now = (__u32)(bpf_ktime_get_ns() / 1000000000ULL);
+
   // LRU_PERCPU_HASH: `val` is this CPU's slot. Plain stores are race-free.
   statvalue *val = (statvalue *)bpf_map_lookup_elem(&pkt_count, key);
   if (likely(val)) {
     val->packets += 1;
     val->bytes += size;
     val->tcp_flags |= tcp_flags;
+    val->last_seen = now;
     return;
   }
 
   // Lost BPF_NOEXIST race: += on this CPU's zeroed slot still sums correctly.
-  statvalue initval = {.packets = 1, .bytes = size, .tcp_flags = tcp_flags};
-  if (unlikely(bpf_map_update_elem(&pkt_count, key, &initval, BPF_NOEXIST) !=
-               0)) {
-    val = (statvalue *)bpf_map_lookup_elem(&pkt_count, key);
-    if (val) {
-      val->packets += 1;
-      val->bytes += size;
-      val->tcp_flags |= tcp_flags;
-    }
+  statvalue initval = {
+      .packets = 1, .bytes = size, .tcp_flags = tcp_flags, .last_seen = now};
+  if (likely(bpf_map_update_elem(&pkt_count, key, &initval, BPF_NOEXIST) ==
+             0)) {
+    bpf_map_update_elem(&flow_first, key, &now, BPF_ANY);
+    return;
+  }
+
+  val = (statvalue *)bpf_map_lookup_elem(&pkt_count, key);
+  if (val) {
+    val->packets += 1;
+    val->bytes += size;
+    val->tcp_flags |= tcp_flags;
+    val->last_seen = now;
   }
 }
 
@@ -1304,6 +1285,7 @@ process_eth(pkt_ctx *pc, void *data_end, __u64 pkt_len, __u8 dir) {
     if (h_proto != ETH_P_ARP || !parse_arp(l3, data_end, &key)) {
       l2_key(eth, l3, data_end, h_proto, &key);
     }
+    key.netns = pc->netns; // the interface index, as process_l3 stamps it
     key.dir = dir;
     update_val(&key, pkt_len);
     return;
@@ -1328,7 +1310,11 @@ tc_process_packet(struct __sk_buff *skb, __u8 dir) {
     return;
   }
 
-  pkt_ctx pc = {.skb = skb, .data = (void *)(long)skb->data};
+  // The key's netns slot carries the interface index in TC/XDP.
+  pkt_ctx pc = {.ctx = skb,
+                .skb = skb,
+                .data = (void *)(long)skb->data,
+                .netns = skb->ifindex};
   void *data_end = (void *)(long)skb->data_end;
 
   process_eth(&pc, data_end, skb->len, dir);
@@ -1336,7 +1322,10 @@ tc_process_packet(struct __sk_buff *skb, __u8 dir) {
 
 static inline __attribute__((always_inline)) void
 xdp_process_packet(struct xdp_md *xdp) {
-  pkt_ctx pc = {.skb = NULL, .data = (void *)(long)xdp->data};
+  pkt_ctx pc = {.ctx = xdp,
+                .skb = NULL,
+                .data = (void *)(long)xdp->data,
+                .netns = xdp->ingress_ifindex};
   void *data_end = (void *)(long)xdp->data_end;
 
   process_eth(&pc, data_end, bpf_xdp_get_buff_len(xdp), DIR_IN);
@@ -1569,7 +1558,8 @@ static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
   __u8 ip_proto;
   size_t ip_payload_len;
   __u32 l4_off;
-  bool non_first_frag = false;
+  bool non_first_frag = false, first_frag = false;
+  __u32 frag_id = 0;
 
   switch (eth_proto) {
   case ETH_P_IP: {

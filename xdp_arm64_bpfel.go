@@ -74,6 +74,33 @@ type xdpFlowkey struct {
 	Pad     [3]uint8
 }
 
+type xdpFragkey struct {
+	_     structs.HostLayout
+	Srcip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Dstip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Id    uint32
+	Proto uint8
+	Pad   [3]uint8
+}
+
+type xdpFragports struct {
+	_       structs.HostLayout
+	SrcPort uint16
+	DstPort uint16
+}
+
 type xdpStatkey struct {
 	_     structs.HostLayout
 	Srcip struct {
@@ -106,17 +133,21 @@ type xdpStatvalue struct {
 	Packets  uint64
 	Bytes    uint64
 	TcpFlags uint8
-	Pad      [7]uint8
+	Pad      [3]uint8
+	LastSeen uint32
 }
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	xdpMapDnsEvents        = "dns_events"
 	xdpMapDnsPending       = "dns_pending"
 	xdpMapFlowAppProto     = "flow_app_proto"
 	xdpMapFlowDns          = "flow_dns"
+	xdpMapFlowFirst        = "flow_first"
 	xdpMapFlowRtt          = "flow_rtt"
+	xdpMapFragPorts        = "frag_ports"
 	xdpMapPktCount         = "pkt_count"
 	xdpMapTotalCount       = "total_count"
 	xdpProgXdpCountPackets = "xdp_count_packets"
@@ -133,6 +164,7 @@ const (
 	xdpVarFilterPortsOn    = "filter_ports_on"
 	xdpVarFilterProtos     = "filter_protos"
 	xdpVarFilterProtosOn   = "filter_protos_on"
+	xdpVarResolveEnabled   = "resolve_enabled"
 )
 
 // loadXdp returns the embedded CollectionSpec for xdp.
@@ -184,10 +216,13 @@ type xdpProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpMapSpecs struct {
+	DnsEvents    *ebpf.MapSpec `ebpf:"dns_events"`
 	DnsPending   *ebpf.MapSpec `ebpf:"dns_pending"`
 	FlowAppProto *ebpf.MapSpec `ebpf:"flow_app_proto"`
 	FlowDns      *ebpf.MapSpec `ebpf:"flow_dns"`
+	FlowFirst    *ebpf.MapSpec `ebpf:"flow_first"`
 	FlowRtt      *ebpf.MapSpec `ebpf:"flow_rtt"`
+	FragPorts    *ebpf.MapSpec `ebpf:"frag_ports"`
 	PktCount     *ebpf.MapSpec `ebpf:"pkt_count"`
 	TotalCount   *ebpf.MapSpec `ebpf:"total_count"`
 }
@@ -209,6 +244,7 @@ type xdpVariableSpecs struct {
 	FilterPortsOn  *ebpf.VariableSpec `ebpf:"filter_ports_on"`
 	FilterProtos   *ebpf.VariableSpec `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.VariableSpec `ebpf:"filter_protos_on"`
+	ResolveEnabled *ebpf.VariableSpec `ebpf:"resolve_enabled"`
 }
 
 // xdpObjects contains all objects after they have been loaded into the kernel.
@@ -231,20 +267,26 @@ func (o *xdpObjects) Close() error {
 //
 // It can be passed to loadXdpObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpMaps struct {
+	DnsEvents    *ebpf.Map `ebpf:"dns_events"`
 	DnsPending   *ebpf.Map `ebpf:"dns_pending"`
 	FlowAppProto *ebpf.Map `ebpf:"flow_app_proto"`
 	FlowDns      *ebpf.Map `ebpf:"flow_dns"`
+	FlowFirst    *ebpf.Map `ebpf:"flow_first"`
 	FlowRtt      *ebpf.Map `ebpf:"flow_rtt"`
+	FragPorts    *ebpf.Map `ebpf:"frag_ports"`
 	PktCount     *ebpf.Map `ebpf:"pkt_count"`
 	TotalCount   *ebpf.Map `ebpf:"total_count"`
 }
 
 func (m *xdpMaps) Close() error {
 	return _XdpClose(
+		m.DnsEvents,
 		m.DnsPending,
 		m.FlowAppProto,
 		m.FlowDns,
+		m.FlowFirst,
 		m.FlowRtt,
+		m.FragPorts,
 		m.PktCount,
 		m.TotalCount,
 	)
@@ -267,6 +309,7 @@ type xdpVariables struct {
 	FilterPortsOn  *ebpf.Variable `ebpf:"filter_ports_on"`
 	FilterProtos   *ebpf.Variable `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.Variable `ebpf:"filter_protos_on"`
+	ResolveEnabled *ebpf.Variable `ebpf:"resolve_enabled"`
 }
 
 // xdpPrograms contains all programs after they have been loaded into the kernel.

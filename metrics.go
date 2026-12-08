@@ -99,7 +99,7 @@ func scrapeMetrics(pktCount, l7, totalCount *ebpf.Map, start time.Time) (string,
 		groups = aggregateStats(filterRows(rows, flowFilter), aggregateKeyFn, runDuration(start))
 	}
 
-	return formatMetrics(total, *aggregateBy, groups), nil
+	return formatMetrics(total, *aggregateBy, groups) + formatProgStats(readProgStats()) + formatNamesLost(), nil
 }
 
 // formatMetrics renders the Prometheus text exposition format. keyName is
