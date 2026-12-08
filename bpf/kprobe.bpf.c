@@ -16,6 +16,32 @@
 #define PKTSTAT_NEEDS_CGROUP_HELPERS
 #include "counter_common.h"
 
+// attribute_sender credits key to the current task — but only when the skb
+// belongs to a userspace socket. Kernel-generated packets (ICMP echo replies
+// and errors, forwarded tunnel traffic) are sent from softirq, which runs on
+// whatever task the CPU interrupted: crediting that task would hand the bytes
+// to an unrelated process or cgroup. Those rows carry no pid/comm/cgroup.
+// Kernels without sk_kern_sock (<4.19) keep the old always-attribute rule.
+static inline __attribute__((always_inline)) void
+attribute_sender(struct sk_buff *skb, statkey *key) {
+  struct sock *sk = BPF_CORE_READ(skb, sk);
+  if (!sk) {
+    return;
+  }
+
+  if (bpf_core_field_exists(sk->sk_kern_sock) &&
+      BPF_CORE_READ_BITFIELD_PROBED(sk, sk_kern_sock)) {
+    return;
+  }
+
+  pid_t pid = bpf_get_current_pid_tgid() >> 32;
+  key->pid = pid;
+  if (pid > 0) {
+    bpf_get_current_comm(&key->comm, sizeof(key->comm));
+  }
+  key->cgroupid = get_current_cgroup_id();
+}
+
 // Before 6.4 the iov_iter iovec pointer was named iov, not __iov.
 struct iov_iter___pre64 {
   const struct iovec *iov;
@@ -313,109 +339,16 @@ int BPF_KPROBE(skb_consume_udp, struct sock *sk, struct sk_buff *skb, int len) {
   return 0;
 }
 
-// transport_header points at the triggering TCP/UDP, not the ICMP being
-// emitted — read IPs from iphdr and take type/code from kprobe args.
-SEC("kprobe/__icmp_send")
-int BPF_KPROBE(__icmp_send, struct sk_buff *skb, __u8 type, __u8 code,
-               __be32 info, const struct ip_options *opt) {
-  struct iphdr *iphdr = (struct iphdr *)(BPF_CORE_READ(skb, head) +
-                                         BPF_CORE_READ(skb, network_header));
-
-  __u16 ihl_raw = (__u16)BPF_CORE_READ_BITFIELD_PROBED(iphdr, ihl);
-  if (unlikely(ihl_raw < 5)) {
-    return 0;
-  }
-
-  statkey key;
-  __builtin_memset(&key, 0, sizeof(key));
-
-  // iphdr is src=peer/dst=us; ICMP error flips that — peer→dst, us→src.
-  __be32 ip4_remote = BPF_CORE_READ(iphdr, saddr);
-  __be32 ip4_local = BPF_CORE_READ(iphdr, daddr);
-  MAP_V4_IN_V6(key.srcip, ip4_local);
-  MAP_V4_IN_V6(key.dstip, ip4_remote);
-
-  key.proto = IPPROTO_ICMP;
-  // ICMP has no ports; stash type/code in the port slots.
-  key.src_port = type;
-  key.dst_port = code;
-
-  pid_t pid = bpf_get_current_pid_tgid() >> 32;
-  key.pid = pid;
-  if (pid > 0) {
-    bpf_get_current_comm(&key.comm, sizeof(key.comm));
-  }
-  key.cgroupid = get_current_cgroup_id();
-
-  // RFC 792: 8B ICMP hdr + orig IP hdr + up to 8 data bytes.
-  __u16 tot_len = bpf_ntohs(BPF_CORE_READ(iphdr, tot_len));
-  __u16 ihl_bytes = ihl_raw * 4;
-  __u16 payload = (ihl_bytes <= tot_len) ? (tot_len - ihl_bytes) : 0;
-  size_t msglen =
-      sizeof(struct icmphdr) + ihl_bytes + (payload > 8 ? 8 : payload);
-
-  key.dir = DIR_OUT;
-  update_val(&key, msglen);
-
-  return 0;
-}
-
-// See __icmp_send for the rationale on skipping process_icmp6().
-SEC("kprobe/icmp6_send")
-int BPF_KPROBE(icmp6_send, struct sk_buff *skb, __u8 type, __u8 code,
-               __u32 info) {
-  struct ipv6hdr *iphdr =
-      (struct ipv6hdr *)(BPF_CORE_READ(skb, head) +
-                         BPF_CORE_READ(skb, network_header));
-
-  statkey key;
-  __builtin_memset(&key, 0, sizeof(key));
-
-  // iphdr has src=peer, dst=us; flip for the ICMPv6 error we emit.
-  BPF_CORE_READ_INTO(&key.dstip, iphdr, saddr);
-  BPF_CORE_READ_INTO(&key.srcip, iphdr, daddr);
-
-  key.proto = IPPROTO_ICMPV6;
-  // ICMP has no ports; stash type/code in the port slots.
-  key.src_port = type;
-  key.dst_port = code;
-
-  pid_t pid = bpf_get_current_pid_tgid() >> 32;
-  key.pid = pid;
-  if (pid > 0) {
-    bpf_get_current_comm(&key.comm, sizeof(key.comm));
-  }
-  key.cgroupid = get_current_cgroup_id();
-
-  // RFC 4443: 8B ICMPv6 hdr + orig packet, capped at min-MTU body (1232).
-  __u16 payload_len = bpf_ntohs(BPF_CORE_READ(iphdr, payload_len));
-  __u32 orig_len = (__u32)sizeof(struct ipv6hdr) + payload_len;
-  __u32 max_body =
-      1280U - (__u32)sizeof(struct ipv6hdr) - (__u32)sizeof(struct icmp6hdr);
-  __u32 body = orig_len < max_body ? orig_len : max_body;
-  size_t msglen = sizeof(struct icmp6hdr) + body;
-
-  key.dir = DIR_OUT;
-  update_val(&key, msglen);
-
-  return 0;
-}
-
 SEC("kprobe/icmp_rcv")
 int BPF_KPROBE(icmp_rcv, struct sk_buff *skb) {
   statkey key;
   __builtin_memset(&key, 0, sizeof(key));
 
-  pid_t pid = bpf_get_current_pid_tgid() >> 32;
-
-  size_t msglen = process_icmp4(skb, &key, pid);
+  // Softirq: the current task is whatever the CPU interrupted, so no
+  // pid/comm/cgroup (see attribute_sender).
+  size_t msglen = process_icmp4(skb, &key, 0);
   if (unlikely(msglen == 0))
     return 0;
-
-  if (pid > 0) {
-    bpf_get_current_comm(&key.comm, sizeof(key.comm));
-  }
-  key.cgroupid = get_current_cgroup_id();
 
   key.dir = DIR_IN;
   update_val(&key, msglen);
@@ -428,16 +361,11 @@ int BPF_KPROBE(icmpv6_rcv, struct sk_buff *skb) {
   statkey key;
   __builtin_memset(&key, 0, sizeof(key));
 
-  pid_t pid = bpf_get_current_pid_tgid() >> 32;
-
-  size_t msglen = process_icmp6(skb, &key, pid);
+  // Softirq: the current task is whatever the CPU interrupted, so no
+  // pid/comm/cgroup (see attribute_sender).
+  size_t msglen = process_icmp6(skb, &key, 0);
   if (unlikely(msglen == 0))
     return 0;
-
-  if (pid > 0) {
-    bpf_get_current_comm(&key.comm, sizeof(key.comm));
-  }
-  key.cgroupid = get_current_cgroup_id();
 
   key.dir = DIR_IN;
   update_val(&key, msglen);
@@ -445,7 +373,7 @@ int BPF_KPROBE(icmpv6_rcv, struct sk_buff *skb) {
   return 0;
 }
 
-// ESP/AH/GRE/OSPF send (v4). Skips TCP/UDP/ICMP — those have own kprobes.
+// ESP/AH/GRE/OSPF send (v4). TCP/UDP/ICMP have their own kprobes.
 SEC("kprobe/ip_local_out")
 int BPF_KPROBE(ip_local_out, struct net *net, struct sock *sk,
                struct sk_buff *skb) {
@@ -456,18 +384,13 @@ int BPF_KPROBE(ip_local_out, struct net *net, struct sock *sk,
   statkey key;
   __builtin_memset(&key, 0, sizeof(key));
 
-  pid_t pid = bpf_get_current_pid_tgid() >> 32;
-
-  size_t msglen = process_l4_skb(skb, &key, pid, ETH_P_IP);
+  size_t msglen = process_l4_skb(skb, &key, ETH_P_IP, false);
   if (unlikely(msglen == 0)) {
     sniff_tcp_skb(skb, ETH_P_IP);
     return 0;
   }
 
-  if (pid > 0) {
-    bpf_get_current_comm(&key.comm, sizeof(key.comm));
-  }
-  key.cgroupid = get_current_cgroup_id();
+  attribute_sender(skb, &key);
 
   key.dir = DIR_OUT;
   update_val(&key, msglen);
@@ -486,18 +409,68 @@ int BPF_KPROBE(ip6_local_out, struct net *net, struct sock *sk,
   statkey key;
   __builtin_memset(&key, 0, sizeof(key));
 
-  pid_t pid = bpf_get_current_pid_tgid() >> 32;
-
-  size_t msglen = process_l4_skb(skb, &key, pid, ETH_P_IPV6);
+  size_t msglen = process_l4_skb(skb, &key, ETH_P_IPV6, false);
   if (unlikely(msglen == 0)) {
     sniff_tcp_skb(skb, ETH_P_IPV6);
     return 0;
   }
 
-  if (pid > 0) {
-    bpf_get_current_comm(&key.comm, sizeof(key.comm));
+  attribute_sender(skb, &key);
+
+  key.dir = DIR_OUT;
+  update_val(&key, msglen);
+
+  return 0;
+}
+
+// ICMP send (v4). ip_local_out cannot see it: ping, raw sockets and the
+// kernel's own echo replies and errors all go ip_push_pending_frames →
+// ip_send_skb → ip_local_out inside ip_output.c, where that chain is inlined
+// and no kprobe fires. ip_output is reached only through dst_output's
+// function pointer, so it always fires, with tot_len already set.
+// Forwarded packets also pass here but carry no socket; they are skipped so
+// routed ICMP is not counted as sent.
+SEC("kprobe/ip_output")
+int BPF_KPROBE(ip_output, struct net *net, struct sock *sk,
+               struct sk_buff *skb) {
+  if (unlikely(!skb) || !BPF_CORE_READ(skb, sk)) {
+    return 0;
   }
-  key.cgroupid = get_current_cgroup_id();
+
+  statkey key;
+  __builtin_memset(&key, 0, sizeof(key));
+
+  size_t msglen = process_l4_skb(skb, &key, ETH_P_IP, true);
+  if (msglen == 0) {
+    return 0;
+  }
+
+  attribute_sender(skb, &key);
+
+  key.dir = DIR_OUT;
+  update_val(&key, msglen);
+
+  return 0;
+}
+
+// ICMPv6 send. ip6_output rather than ip6_local_out: neighbour discovery
+// (ndisc_send_skb) calls dst_output directly and skips ip6_local_out.
+SEC("kprobe/ip6_output")
+int BPF_KPROBE(ip6_output, struct net *net, struct sock *sk,
+               struct sk_buff *skb) {
+  if (unlikely(!skb) || !BPF_CORE_READ(skb, sk)) {
+    return 0;
+  }
+
+  statkey key;
+  __builtin_memset(&key, 0, sizeof(key));
+
+  size_t msglen = process_l4_skb(skb, &key, ETH_P_IPV6, true);
+  if (msglen == 0) {
+    return 0;
+  }
+
+  attribute_sender(skb, &key);
 
   key.dir = DIR_OUT;
   update_val(&key, msglen);
@@ -506,7 +479,6 @@ int BPF_KPROBE(ip6_local_out, struct net *net, struct sock *sk,
 }
 
 // ESP/AH/GRE/OSPF recv (v4). Pre-routing: counts transit on routers.
-// PID/comm typically 0/swapper (softirq context).
 SEC("kprobe/ip_rcv")
 int BPF_KPROBE(ip_rcv, struct sk_buff *skb, struct net_device *dev,
                struct packet_type *pt, struct net_device *orig_dev) {
@@ -517,19 +489,13 @@ int BPF_KPROBE(ip_rcv, struct sk_buff *skb, struct net_device *dev,
   statkey key;
   __builtin_memset(&key, 0, sizeof(key));
 
-  pid_t pid = bpf_get_current_pid_tgid() >> 32;
-
-  size_t msglen = process_l4_skb(skb, &key, pid, ETH_P_IP);
+  size_t msglen = process_l4_skb(skb, &key, ETH_P_IP, false);
   if (unlikely(msglen == 0)) {
     sniff_tcp_skb(skb, ETH_P_IP);
     return 0;
   }
 
-  if (pid > 0) {
-    bpf_get_current_comm(&key.comm, sizeof(key.comm));
-  }
-  key.cgroupid = get_current_cgroup_id();
-
+  // Softirq, before any socket lookup: no pid/comm/cgroup to give.
   key.dir = DIR_IN;
   update_val(&key, msglen);
 
@@ -547,19 +513,13 @@ int BPF_KPROBE(ipv6_rcv, struct sk_buff *skb, struct net_device *dev,
   statkey key;
   __builtin_memset(&key, 0, sizeof(key));
 
-  pid_t pid = bpf_get_current_pid_tgid() >> 32;
-
-  size_t msglen = process_l4_skb(skb, &key, pid, ETH_P_IPV6);
+  size_t msglen = process_l4_skb(skb, &key, ETH_P_IPV6, false);
   if (unlikely(msglen == 0)) {
     sniff_tcp_skb(skb, ETH_P_IPV6);
     return 0;
   }
 
-  if (pid > 0) {
-    bpf_get_current_comm(&key.comm, sizeof(key.comm));
-  }
-  key.cgroupid = get_current_cgroup_id();
-
+  // Softirq, before any socket lookup: no pid/comm/cgroup to give.
   key.dir = DIR_IN;
   update_val(&key, msglen);
 

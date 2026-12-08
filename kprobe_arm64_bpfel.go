@@ -82,13 +82,13 @@ const (
 	kprobeMapTcpRcvSeq         = "tcp_rcv_seq"
 	kprobeMapTcpSendInflight   = "tcp_send_inflight"
 	kprobeMapTotalCount        = "total_count"
-	kprobeProgIcmpSend         = "__icmp_send"
-	kprobeProgIcmp6Send        = "icmp6_send"
 	kprobeProgIcmpRcv          = "icmp_rcv"
 	kprobeProgIcmpv6Rcv        = "icmpv6_rcv"
 	kprobeProgIp6LocalOut      = "ip6_local_out"
+	kprobeProgIp6Output        = "ip6_output"
 	kprobeProgIp6SendSkb       = "ip6_send_skb"
 	kprobeProgIpLocalOut       = "ip_local_out"
+	kprobeProgIpOutput         = "ip_output"
 	kprobeProgIpRcv            = "ip_rcv"
 	kprobeProgIpSendSkb        = "ip_send_skb"
 	kprobeProgIpv6Rcv          = "ipv6_rcv"
@@ -151,13 +151,13 @@ type kprobeSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type kprobeProgramSpecs struct {
-	IcmpSend         *ebpf.ProgramSpec `ebpf:"__icmp_send"`
-	Icmp6Send        *ebpf.ProgramSpec `ebpf:"icmp6_send"`
 	IcmpRcv          *ebpf.ProgramSpec `ebpf:"icmp_rcv"`
 	Icmpv6Rcv        *ebpf.ProgramSpec `ebpf:"icmpv6_rcv"`
 	Ip6LocalOut      *ebpf.ProgramSpec `ebpf:"ip6_local_out"`
+	Ip6Output        *ebpf.ProgramSpec `ebpf:"ip6_output"`
 	Ip6SendSkb       *ebpf.ProgramSpec `ebpf:"ip6_send_skb"`
 	IpLocalOut       *ebpf.ProgramSpec `ebpf:"ip_local_out"`
+	IpOutput         *ebpf.ProgramSpec `ebpf:"ip_output"`
 	IpRcv            *ebpf.ProgramSpec `ebpf:"ip_rcv"`
 	IpSendSkb        *ebpf.ProgramSpec `ebpf:"ip_send_skb"`
 	Ipv6Rcv          *ebpf.ProgramSpec `ebpf:"ipv6_rcv"`
@@ -252,13 +252,13 @@ type kprobeVariables struct {
 //
 // It can be passed to loadKprobeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type kprobePrograms struct {
-	IcmpSend         *ebpf.Program `ebpf:"__icmp_send"`
-	Icmp6Send        *ebpf.Program `ebpf:"icmp6_send"`
 	IcmpRcv          *ebpf.Program `ebpf:"icmp_rcv"`
 	Icmpv6Rcv        *ebpf.Program `ebpf:"icmpv6_rcv"`
 	Ip6LocalOut      *ebpf.Program `ebpf:"ip6_local_out"`
+	Ip6Output        *ebpf.Program `ebpf:"ip6_output"`
 	Ip6SendSkb       *ebpf.Program `ebpf:"ip6_send_skb"`
 	IpLocalOut       *ebpf.Program `ebpf:"ip_local_out"`
+	IpOutput         *ebpf.Program `ebpf:"ip_output"`
 	IpRcv            *ebpf.Program `ebpf:"ip_rcv"`
 	IpSendSkb        *ebpf.Program `ebpf:"ip_send_skb"`
 	Ipv6Rcv          *ebpf.Program `ebpf:"ipv6_rcv"`
@@ -271,13 +271,13 @@ type kprobePrograms struct {
 
 func (p *kprobePrograms) Close() error {
 	return _KprobeClose(
-		p.IcmpSend,
-		p.Icmp6Send,
 		p.IcmpRcv,
 		p.Icmpv6Rcv,
 		p.Ip6LocalOut,
+		p.Ip6Output,
 		p.Ip6SendSkb,
 		p.IpLocalOut,
+		p.IpOutput,
 		p.IpRcv,
 		p.IpSendSkb,
 		p.Ipv6Rcv,

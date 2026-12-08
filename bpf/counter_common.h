@@ -1127,11 +1127,21 @@ decode_l4_meta(const __u8 *b, __u8 ip_proto, statkey *key) {
     key->src_port = b[1];
     key->dst_port = b[0];
     break;
+  case IPPROTO_ICMP:   // src_port=type, dst_port=code, as in process_ip4
+  case IPPROTO_ICMPV6: // and process_ip6
+    key->src_port = b[0];
+    key->dst_port = b[1];
+    break;
   }
 }
 
-// Fill `key` from an skb for ESP/AH/GRE/OSPF; returns 0 to skip everything else
-// (TCP/UDP/ICMP have their own kprobes — counting here would double-count).
+// Fill `key` from an skb for ESP/AH/GRE/OSPF or, with `icmp_only`, for
+// ICMP/ICMPv6 alone; returns 0 to skip everything else. TCP/UDP have their
+// own kprobes. ICMP is counted only on send, at ip{,6}_output (see the
+// kprobe there); received ICMP is counted in icmp_rcv/icmpv6_rcv after
+// local delivery, where forwarded traffic is not.
+//
+// Leaves pid/comm/cgroup unset; the caller decides attribution.
 //
 // Non-first fragments count under zeroed port slots, as in process_ip4 /
 // process_ip6: their bytes at the L4 offset are payload, not a header.
@@ -1150,8 +1160,9 @@ decode_l4_meta(const __u8 *b, __u8 ip_proto, statkey *key) {
 //
 // __noinline: inlining tripped "R3 !read_ok" in the verifier on kernel 6.12.
 static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
-                                                       statkey *key, pid_t pid,
-                                                       __u16 eth_proto) {
+                                                       statkey *key,
+                                                       __u16 eth_proto,
+                                                       bool icmp_only) {
   unsigned char *head = (unsigned char *)BPF_CORE_READ(skb, head);
   __u16 nh_off = BPF_CORE_READ(skb, network_header);
   __u32 skb_len = BPF_CORE_READ(skb, len);
@@ -1169,8 +1180,9 @@ static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
     struct iphdr *iphdr = (struct iphdr *)(head + nh_off);
     ip_proto = BPF_CORE_READ(iphdr, protocol);
 
-    if (ip_proto != IPPROTO_ESP && ip_proto != IPPROTO_AH &&
-        ip_proto != IPPROTO_GRE && ip_proto != IPPROTO_OSPF) {
+    if (icmp_only ? ip_proto != IPPROTO_ICMP
+                  : (ip_proto != IPPROTO_ESP && ip_proto != IPPROTO_AH &&
+                     ip_proto != IPPROTO_GRE && ip_proto != IPPROTO_OSPF)) {
       return 0;
     }
 
@@ -1187,7 +1199,7 @@ static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
       tot_len = skb_len; // send side: not filled in yet (see above)
     }
     __u8 ihl_raw = (__u8)BPF_CORE_READ_BITFIELD_PROBED(iphdr, ihl);
-    // ihl < 5 is malformed; match process_ip4 / __icmp_send.
+    // ihl < 5 is malformed; match process_ip4.
     if (unlikely(ihl_raw < 5)) {
       return 0;
     }
@@ -1228,8 +1240,9 @@ static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
       }
     }
 
-    if (ip_proto != IPPROTO_ESP && ip_proto != IPPROTO_AH &&
-        ip_proto != IPPROTO_GRE && ip_proto != IPPROTO_OSPF) {
+    if (icmp_only ? ip_proto != IPPROTO_ICMPV6
+                  : (ip_proto != IPPROTO_ESP && ip_proto != IPPROTO_AH &&
+                     ip_proto != IPPROTO_GRE && ip_proto != IPPROTO_OSPF)) {
       return 0;
     }
 
@@ -1250,7 +1263,6 @@ static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
   }
 
   key->proto = ip_proto;
-  key->pid = pid;
 
   // 8 bytes cover every field decode_l4_meta reads (AH SPI ends at byte 8).
   // Slots stay zero when the header is not in linear data or the read fails.
