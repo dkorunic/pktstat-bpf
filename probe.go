@@ -156,11 +156,12 @@ func startTC(objs tcObjects, ifaces []*net.Interface, links []link.Link) []link.
 	// TCX ingress + egress; requires v6.6+.
 	for _, iface := range ifaces {
 		for _, dir := range [...]struct {
-			attach ebpf.AttachType
+			prog   *ebpf.Program
 			name   string
-		}{{ebpf.AttachTCXIngress, "ingress"}, {ebpf.AttachTCXEgress, "egress"}} {
+			attach ebpf.AttachType
+		}{{objs.TcIngress, "ingress", ebpf.AttachTCXIngress}, {objs.TcEgress, "egress", ebpf.AttachTCXEgress}} {
 			l, err = link.AttachTCX(link.TCXOptions{
-				Program:   objs.TcCountPackets,
+				Program:   dir.prog,
 				Attach:    dir.attach,
 				Interface: iface.Index,
 			})

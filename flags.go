@@ -34,6 +34,7 @@ var (
 	xdpAttachFlags                                                             link.XDPAttachFlags
 	aggregateKeyFn                                                             func(statEntry) string
 	flowFilter                                                                 func(statEntry) bool
+	flowFilterCfg                                                              *flowFilterSpec
 	exitOverBps, exitOverPPSVal                                                float64
 )
 
@@ -123,9 +124,13 @@ func parseFlags() {
 		fatalFlagf("invalid XDP mode: %v, pick from: auto, generic, native or offload", *xdpMode)
 	}
 
-	flowFilter, err = buildFlowFilter(*filterHost, *filterPort, *filterProto)
+	flowFilterCfg, err = parseFlowFilter(*filterHost, *filterPort, *filterProto)
 	if err != nil {
 		fatalFlagf("invalid filter: %v", err)
+	}
+
+	if flowFilterCfg != nil {
+		flowFilter = flowFilterCfg.match
 	}
 
 	// --aggregate-by implies --aggregate; resolving here keeps main() free of

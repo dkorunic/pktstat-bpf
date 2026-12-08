@@ -14,9 +14,19 @@
 
 #include "counter_common.h"
 
+// Two programs rather than one attached twice: a TCX program cannot reliably
+// tell which hook it runs on (ingress_ifindex is also set on forwarded
+// egress packets), and the direction is part of the flow key.
 SEC("tc")
-int tc_count_packets(struct __sk_buff *skb) {
-  tc_process_packet(skb);
+int tc_ingress(struct __sk_buff *skb) {
+  tc_process_packet(skb, DIR_IN);
+
+  return TC_ACT_UNSPEC;
+}
+
+SEC("tc")
+int tc_egress(struct __sk_buff *skb) {
+  tc_process_packet(skb, DIR_OUT);
 
   return TC_ACT_UNSPEC;
 }

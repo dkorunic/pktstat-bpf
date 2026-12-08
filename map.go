@@ -335,6 +335,7 @@ func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow 
 		DstIP:    bytesToAddr(key.Dstip.In6U.U6Addr8),
 		Proto:    protoToString(key.Proto),
 		AppProto: appProtoToString(proto),
+		Dir:      dirToString(key.Dir),
 		SrcPort:  key.SrcPort,
 		DstPort:  key.DstPort,
 		Bytes:    val.Bytes,

@@ -7,7 +7,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -859,20 +861,24 @@ func TestAggKeyFuncAll(t *testing.T) {
 
 	e := mkAggEntry(protoTCP, "/sys/fs/cgroup/x", testComm, 42, 100, 2)
 	e.SrcPort, e.DstPort = 40000, 443
+	e.Dir = "out"
 
 	want := map[string]string{
-		"cgroup":  "/sys/fs/cgroup/x",
-		"comm":    testComm,
-		"proto":   protoTCP,
-		"pid":     "42",
-		"srcip":   testSrcIP,
-		"dstip":   testDstIP,
-		"l7":      "",
-		"srcport": "40000/TCP",
-		"dstport": "443/TCP",
-		"srcnet":  "10.0.0.0/24",
-		"dstnet":  "10.0.0.0/24",
-		"pair":    testSrcIP + " -> " + testDstIP,
+		"cgroup":    "/sys/fs/cgroup/x",
+		"comm":      testComm,
+		"proto":     protoTCP,
+		"pid":       "42",
+		"srcip":     testSrcIP,
+		"dstip":     testDstIP,
+		"l7":        "",
+		"srcport":   "40000/TCP",
+		"dstport":   "443/TCP",
+		"srcnet":    "10.0.0.0/24",
+		"dstnet":    "10.0.0.0/24",
+		"pair":      testSrcIP + " -> " + testDstIP,
+		"dir":       "out",
+		"pod":       "",
+		"container": "",
 	}
 
 	// aggregateKeys is the source of truth for the flag help text; every
@@ -1393,5 +1399,120 @@ func TestAggKeysPortsAndNets(t *testing.T) {
 
 	if got := netKey(netip.Addr{}); got != "" {
 		t.Errorf("zero addr netKey = %q, want empty (unknown)", got)
+	}
+}
+
+func TestParseFlowFilterRejects(t *testing.T) {
+	t.Parallel()
+
+	if _, err := parseFlowFilter("", "", "tcp,nosuchproto"); !errors.Is(err, errUnknownProto) {
+		t.Errorf("unknown proto: err = %v, want errUnknownProto", err)
+	}
+
+	hosts := strings.Repeat("10.0.0.1,", filterMaxNets) + "10.0.0.2"
+	if _, err := parseFlowFilter(hosts, "", ""); !errors.Is(err, errTooManyHosts) {
+		t.Errorf("%d hosts: err = %v, want errTooManyHosts", filterMaxNets+1, err)
+	}
+}
+
+func TestLookupProto(t *testing.T) {
+	t.Parallel()
+
+	for in, want := range map[string]uint8{"tcp": 6, "Udp": 17, "ipv6-icmp": 58, "tcp-retx": 253, "arp": 254} {
+		if _, got, ok := lookupProto(in); !ok || got != want {
+			t.Errorf("lookupProto(%q) = %d, %v; want %d", in, got, ok, want)
+		}
+	}
+}
+
+// The BPF side compares statkey bytes (IPv4 stored as ::ffff:a.b.c.d) with
+// pre-masked address/mask pairs, so IPv4 prefixes need the 96-bit mapped
+// prefix added and the address must already be masked.
+func TestFlowFilterBPFNets(t *testing.T) {
+	t.Parallel()
+
+	f, err := parseFlowFilter("192.168.7.9/16,2001:db8::/33", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nets := f.bpfNets()
+
+	v4 := nets[0]
+	if want := netip.MustParseAddr("::ffff:192.168.0.0").As16(); v4.Addr != want {
+		t.Errorf("v4 addr = %v, want %v", v4.Addr, want)
+	}
+
+	if !slices.Equal(v4.Mask[:14], slices.Repeat([]byte{0xff}, 14)) || v4.Mask[14] != 0 || v4.Mask[15] != 0 {
+		t.Errorf("v4 /16 mask = %x, want 14 bytes of ff (96+16 bits)", v4.Mask)
+	}
+
+	v6 := nets[1]
+	if v6.Mask[3] != 0xff || v6.Mask[4] != 0x80 || v6.Mask[5] != 0 {
+		t.Errorf("v6 /33 mask = %x, want four 0xff bytes then 0x80", v6.Mask)
+	}
+
+	if nets[2] != (bpfFilterNet{}) {
+		t.Error("unused slots must stay zero")
+	}
+}
+
+func TestFlowFilterBPFBitmaps(t *testing.T) {
+	t.Parallel()
+
+	f, err := parseFlowFilter("", "0,65535,80", "udp,arp")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ports := f.bpfPorts()
+	if ports[0] != 1 || ports[1] != 1<<(80-64) || ports[1023] != 1<<63 {
+		t.Errorf("port bitmap words = %#x / %#x / %#x", ports[0], ports[1], ports[1023])
+	}
+
+	protos := f.bpfProtos()
+	if protos[0] != 1<<17 || protos[3] != 1<<(254-192) {
+		t.Errorf("proto bitmap = %#x", protos)
+	}
+}
+
+func TestContainerKeys(t *testing.T) {
+	t.Parallel()
+
+	const id = "4f2a6c1d9e8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a29"
+
+	for _, tt := range []struct{ path, pod, ctr string }{
+		{
+			path: "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1b2c3d4e_5f60_7182_93a4_b5c6d7e8f901.slice/cri-containerd-" + id + ".scope",
+			pod:  "1b2c3d4e-5f60-7182-93a4-b5c6d7e8f901", ctr: id[:12],
+		},
+		{path: "/kubepods/besteffort/pod1b2c3d4e-5f60-7182-93a4-b5c6d7e8f901/" + id, pod: "1b2c3d4e-5f60-7182-93a4-b5c6d7e8f901", ctr: id[:12]},
+		{path: "/system.slice/docker-" + id + ".scope", pod: "", ctr: id[:12]},
+		{path: "/user.slice/user-1000.slice/session-3.scope", pod: "", ctr: ""},
+		{path: "", pod: "", ctr: ""},
+	} {
+		if got := podFromCgroup(tt.path); got != tt.pod {
+			t.Errorf("podFromCgroup(%q) = %q, want %q", tt.path, got, tt.pod)
+		}
+
+		if got := containerFromCgroup(tt.path); got != tt.ctr {
+			t.Errorf("containerFromCgroup(%q) = %q, want %q", tt.path, got, tt.ctr)
+		}
+	}
+}
+
+func TestOutputPlainDir(t *testing.T) {
+	t.Parallel()
+
+	e := mkAggEntry(protoTCP, "", "", 0, 100, 1)
+	e.Dir = "in"
+
+	if out := outputPlain([]statEntry{e}, false); !strings.Contains(out, ", dir: in,") {
+		t.Errorf("outputPlain lacks dir: %q", out)
+	}
+
+	e.Dir = ""
+	if out := outputPlain([]statEntry{e}, false); strings.Contains(out, "dir:") {
+		t.Errorf("unknown direction must be omitted: %q", out)
 	}
 }

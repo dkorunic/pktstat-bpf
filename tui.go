@@ -223,7 +223,7 @@ func rowMatchesText(e statEntry, needle string) bool {
 //     rows from the table (RemoveRow from the bottom up) but keep them in
 //     the pool for re-attachment if N grows again.
 //
-// Columns: bitrate, packets, bytes, proto, src, dst, type/spi/inner/opcode,
+// Columns: bitrate, packets, bytes, proto, l7, dir, src, dst, type/spi/inner/opcode,
 // code/flags/version, plus pid/comm/cgroup when --kprobes or --cgroup is set.
 // The grouped view reuses the leading cells for aggHeaders and blanks the rest.
 func updateStatsTable(app *tview.Application, table *tview.Table, st *tuiState, updateInfo func(float64),
@@ -239,6 +239,7 @@ func updateStatsTable(app *tview.Application, table *tview.Table, st *tuiState, 
 		"bytes",
 		"proto",
 		"l7",
+		"dir",
 		"src",
 		"dst",
 		"type",
@@ -250,7 +251,7 @@ func updateStatsTable(app *tview.Application, table *tview.Table, st *tuiState, 
 
 	// Drop pid/comm/cgroup columns when not in --kprobes / --cgroup mode.
 	if !*useKProbes && *useCGroup == "" {
-		headers = headers[:9]
+		headers = headers[:10]
 	}
 
 	// Hoisted: flags are immutable after startup.
@@ -427,63 +428,64 @@ func fillFlowRow(row []*tview.TableCell, v statEntry, showProcInfo bool, addrBuf
 	row[2].Text = strconv.FormatUint(v.Bytes, 10)
 	row[3].Text = v.Proto
 	row[4].Text = v.AppProto
+	row[5].Text = v.Dir
 
 	switch v.Proto {
 	case protoICMPv4, protoICMPv6:
 		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-		row[5].Text = string(addrBuf)
-		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
 		row[6].Text = string(addrBuf)
-		row[7].Text = strconv.Itoa(int(v.SrcPort))
-		row[8].Text = strconv.Itoa(int(v.DstPort))
+		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		row[7].Text = string(addrBuf)
+		row[8].Text = strconv.Itoa(int(v.SrcPort))
+		row[9].Text = strconv.Itoa(int(v.DstPort))
 	case protoESP, protoAH:
 		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-		row[5].Text = string(addrBuf)
-		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
 		row[6].Text = string(addrBuf)
+		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		row[7].Text = string(addrBuf)
 		spi := uint32(v.SrcPort)<<16 | uint32(v.DstPort)
 		addrBuf = append(addrBuf[:0], '0', 'x')
 		addrBuf = strconv.AppendUint(addrBuf, uint64(spi), 16)
-		row[7].Text = string(addrBuf)
-		row[8].Text = ""
+		row[8].Text = string(addrBuf)
+		row[9].Text = ""
 	case protoGRE:
 		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-		row[5].Text = string(addrBuf)
-		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
 		row[6].Text = string(addrBuf)
-		row[7].Text = greInnerName(v.SrcPort)
+		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		row[7].Text = string(addrBuf)
+		row[8].Text = greInnerName(v.SrcPort)
 		addrBuf = append(addrBuf[:0], '0', 'x')
 		addrBuf = appendHex16(addrBuf, v.DstPort)
-		row[8].Text = string(addrBuf)
+		row[9].Text = string(addrBuf)
 	case protoOSPF:
 		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-		row[5].Text = string(addrBuf)
-		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
 		row[6].Text = string(addrBuf)
-		row[7].Text = ospfTypeName(v.SrcPort)
+		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		row[7].Text = string(addrBuf)
+		row[8].Text = ospfTypeName(v.SrcPort)
 		addrBuf = append(addrBuf[:0], 'v')
 		addrBuf = strconv.AppendUint(addrBuf, uint64(v.DstPort), 10)
-		row[8].Text = string(addrBuf)
+		row[9].Text = string(addrBuf)
 	case protoARP:
 		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-		row[5].Text = string(addrBuf)
-		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
 		row[6].Text = string(addrBuf)
-		row[7].Text = arpOpName(v.SrcPort)
-		row[8].Text = ""
+		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		row[7].Text = string(addrBuf)
+		row[8].Text = arpOpName(v.SrcPort)
+		row[9].Text = ""
 	default:
 		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
 		addrBuf = append(addrBuf, ':')
 		addrBuf = strconv.AppendUint(addrBuf, uint64(v.SrcPort), 10)
-		row[5].Text = string(addrBuf)
+		row[6].Text = string(addrBuf)
 
 		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
 		addrBuf = append(addrBuf, ':')
 		addrBuf = strconv.AppendUint(addrBuf, uint64(v.DstPort), 10)
-		row[6].Text = string(addrBuf)
+		row[7].Text = string(addrBuf)
 
-		row[7].Text = ""
 		row[8].Text = ""
+		row[9].Text = ""
 	}
 
 	if showProcInfo {
@@ -492,9 +494,9 @@ func fillFlowRow(row []*tview.TableCell, v statEntry, showProcInfo bool, addrBuf
 			pidStr = strconv.FormatInt(int64(v.Pid), 10)
 		}
 
-		row[9].Text = pidStr
-		row[10].Text = v.Comm
-		row[11].Text = v.CGroup
+		row[10].Text = pidStr
+		row[11].Text = v.Comm
+		row[12].Text = v.CGroup
 	}
 
 	return addrBuf

@@ -13,6 +13,12 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type tcFilterNet struct {
+	_    structs.HostLayout
+	Addr [4]uint32
+	Mask [4]uint32
+}
+
 type tcFlowkey struct {
 	_     structs.HostLayout
 	Srcip struct {
@@ -57,7 +63,8 @@ type tcStatkey struct {
 	SrcPort  uint16
 	DstPort  uint16
 	Proto    uint8
-	_        [7]byte
+	Dir      uint8
+	_        [6]byte
 }
 
 type tcStatvalue struct {
@@ -70,12 +77,20 @@ type tcStatvalue struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	tcMapFlowAppProto    = "flow_app_proto"
-	tcMapPktCount        = "pkt_count"
-	tcMapTotalCount      = "total_count"
-	tcProgTcCountPackets = "tc_count_packets"
-	tcVarAggregateOnly   = "aggregate_only"
-	tcVarArpEnabled      = "arp_enabled"
+	tcMapFlowAppProto   = "flow_app_proto"
+	tcMapPktCount       = "pkt_count"
+	tcMapTotalCount     = "total_count"
+	tcProgTcEgress      = "tc_egress"
+	tcProgTcIngress     = "tc_ingress"
+	tcVarAggregateOnly  = "aggregate_only"
+	tcVarArpEnabled     = "arp_enabled"
+	tcVarFilterEnabled  = "filter_enabled"
+	tcVarFilterNets     = "filter_nets"
+	tcVarFilterNetsCnt  = "filter_nets_cnt"
+	tcVarFilterPorts    = "filter_ports"
+	tcVarFilterPortsOn  = "filter_ports_on"
+	tcVarFilterProtos   = "filter_protos"
+	tcVarFilterProtosOn = "filter_protos_on"
 )
 
 // loadTc returns the embedded CollectionSpec for tc.
@@ -120,7 +135,8 @@ type tcSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type tcProgramSpecs struct {
-	TcCountPackets *ebpf.ProgramSpec `ebpf:"tc_count_packets"`
+	TcEgress  *ebpf.ProgramSpec `ebpf:"tc_egress"`
+	TcIngress *ebpf.ProgramSpec `ebpf:"tc_ingress"`
 }
 
 // tcMapSpecs contains maps before they are loaded into the kernel.
@@ -136,8 +152,15 @@ type tcMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type tcVariableSpecs struct {
-	AggregateOnly *ebpf.VariableSpec `ebpf:"aggregate_only"`
-	ArpEnabled    *ebpf.VariableSpec `ebpf:"arp_enabled"`
+	AggregateOnly  *ebpf.VariableSpec `ebpf:"aggregate_only"`
+	ArpEnabled     *ebpf.VariableSpec `ebpf:"arp_enabled"`
+	FilterEnabled  *ebpf.VariableSpec `ebpf:"filter_enabled"`
+	FilterNets     *ebpf.VariableSpec `ebpf:"filter_nets"`
+	FilterNetsCnt  *ebpf.VariableSpec `ebpf:"filter_nets_cnt"`
+	FilterPorts    *ebpf.VariableSpec `ebpf:"filter_ports"`
+	FilterPortsOn  *ebpf.VariableSpec `ebpf:"filter_ports_on"`
+	FilterProtos   *ebpf.VariableSpec `ebpf:"filter_protos"`
+	FilterProtosOn *ebpf.VariableSpec `ebpf:"filter_protos_on"`
 }
 
 // tcObjects contains all objects after they have been loaded into the kernel.
@@ -177,20 +200,29 @@ func (m *tcMaps) Close() error {
 //
 // It can be passed to loadTcObjects or ebpf.CollectionSpec.LoadAndAssign.
 type tcVariables struct {
-	AggregateOnly *ebpf.Variable `ebpf:"aggregate_only"`
-	ArpEnabled    *ebpf.Variable `ebpf:"arp_enabled"`
+	AggregateOnly  *ebpf.Variable `ebpf:"aggregate_only"`
+	ArpEnabled     *ebpf.Variable `ebpf:"arp_enabled"`
+	FilterEnabled  *ebpf.Variable `ebpf:"filter_enabled"`
+	FilterNets     *ebpf.Variable `ebpf:"filter_nets"`
+	FilterNetsCnt  *ebpf.Variable `ebpf:"filter_nets_cnt"`
+	FilterPorts    *ebpf.Variable `ebpf:"filter_ports"`
+	FilterPortsOn  *ebpf.Variable `ebpf:"filter_ports_on"`
+	FilterProtos   *ebpf.Variable `ebpf:"filter_protos"`
+	FilterProtosOn *ebpf.Variable `ebpf:"filter_protos_on"`
 }
 
 // tcPrograms contains all programs after they have been loaded into the kernel.
 //
 // It can be passed to loadTcObjects or ebpf.CollectionSpec.LoadAndAssign.
 type tcPrograms struct {
-	TcCountPackets *ebpf.Program `ebpf:"tc_count_packets"`
+	TcEgress  *ebpf.Program `ebpf:"tc_egress"`
+	TcIngress *ebpf.Program `ebpf:"tc_ingress"`
 }
 
 func (p *tcPrograms) Close() error {
 	return _TcClose(
-		p.TcCountPackets,
+		p.TcEgress,
+		p.TcIngress,
 	)
 }
 

@@ -13,6 +13,12 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type xdpFilterNet struct {
+	_    structs.HostLayout
+	Addr [4]uint32
+	Mask [4]uint32
+}
+
 type xdpFlowkey struct {
 	_     structs.HostLayout
 	Srcip struct {
@@ -57,7 +63,8 @@ type xdpStatkey struct {
 	SrcPort  uint16
 	DstPort  uint16
 	Proto    uint8
-	_        [7]byte
+	Dir      uint8
+	_        [6]byte
 }
 
 type xdpStatvalue struct {
@@ -76,6 +83,13 @@ const (
 	xdpProgXdpCountPackets = "xdp_count_packets"
 	xdpVarAggregateOnly    = "aggregate_only"
 	xdpVarArpEnabled       = "arp_enabled"
+	xdpVarFilterEnabled    = "filter_enabled"
+	xdpVarFilterNets       = "filter_nets"
+	xdpVarFilterNetsCnt    = "filter_nets_cnt"
+	xdpVarFilterPorts      = "filter_ports"
+	xdpVarFilterPortsOn    = "filter_ports_on"
+	xdpVarFilterProtos     = "filter_protos"
+	xdpVarFilterProtosOn   = "filter_protos_on"
 )
 
 // loadXdp returns the embedded CollectionSpec for xdp.
@@ -136,8 +150,15 @@ type xdpMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpVariableSpecs struct {
-	AggregateOnly *ebpf.VariableSpec `ebpf:"aggregate_only"`
-	ArpEnabled    *ebpf.VariableSpec `ebpf:"arp_enabled"`
+	AggregateOnly  *ebpf.VariableSpec `ebpf:"aggregate_only"`
+	ArpEnabled     *ebpf.VariableSpec `ebpf:"arp_enabled"`
+	FilterEnabled  *ebpf.VariableSpec `ebpf:"filter_enabled"`
+	FilterNets     *ebpf.VariableSpec `ebpf:"filter_nets"`
+	FilterNetsCnt  *ebpf.VariableSpec `ebpf:"filter_nets_cnt"`
+	FilterPorts    *ebpf.VariableSpec `ebpf:"filter_ports"`
+	FilterPortsOn  *ebpf.VariableSpec `ebpf:"filter_ports_on"`
+	FilterProtos   *ebpf.VariableSpec `ebpf:"filter_protos"`
+	FilterProtosOn *ebpf.VariableSpec `ebpf:"filter_protos_on"`
 }
 
 // xdpObjects contains all objects after they have been loaded into the kernel.
@@ -177,8 +198,15 @@ func (m *xdpMaps) Close() error {
 //
 // It can be passed to loadXdpObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpVariables struct {
-	AggregateOnly *ebpf.Variable `ebpf:"aggregate_only"`
-	ArpEnabled    *ebpf.Variable `ebpf:"arp_enabled"`
+	AggregateOnly  *ebpf.Variable `ebpf:"aggregate_only"`
+	ArpEnabled     *ebpf.Variable `ebpf:"arp_enabled"`
+	FilterEnabled  *ebpf.Variable `ebpf:"filter_enabled"`
+	FilterNets     *ebpf.Variable `ebpf:"filter_nets"`
+	FilterNetsCnt  *ebpf.Variable `ebpf:"filter_nets_cnt"`
+	FilterPorts    *ebpf.Variable `ebpf:"filter_ports"`
+	FilterPortsOn  *ebpf.Variable `ebpf:"filter_ports_on"`
+	FilterProtos   *ebpf.Variable `ebpf:"filter_protos"`
+	FilterProtosOn *ebpf.Variable `ebpf:"filter_protos_on"`
 }
 
 // xdpPrograms contains all programs after they have been loaded into the kernel.

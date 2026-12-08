@@ -19,6 +19,7 @@ typedef struct statkey_t {
   __u16 src_port;
   __u16 dst_port;
   __u8 proto;
+  __u8 dir; // DIR_IN / DIR_OUT; occupies former tail padding, size unchanged
 } statkey;
 
 typedef struct statvalue_t {
@@ -50,6 +51,79 @@ struct {
 // per-flow write — the pkt_count hash update and the L7 sniffer — leaving
 // just the total_count bump.
 volatile const __u8 aggregate_only = 0;
+
+// Load-time flow filter, patched from --host/--port/--proto. It must agree
+// with the userland predicate (flowFilterSpec.match in output.go), which is
+// what the unit tests exercise. filter_enabled == 0 folds every check away.
+//
+// Applied in update_val *before* the total_count bump, so a filtered
+// --aggregate keeps the eviction-proof totals-only fast path, and in both L7
+// cachers, so filtered-out flows create no flow_app_proto entries either.
+typedef struct filter_net_t {
+  __u32 addr[4]; // in6_addr byte layout (IPv4 as ::ffff:a.b.c.d), pre-masked
+  __u32 mask[4];
+} filter_net;
+
+volatile const __u8 filter_enabled = 0;
+volatile const __u8 filter_ports_on = 0;
+volatile const __u8 filter_protos_on = 0;
+volatile const __u32 filter_nets_cnt = 0;
+volatile const filter_net filter_nets[FILTER_MAX_NETS] = {};
+volatile const __u64 filter_ports[FILTER_PORT_WORDS] = {};
+volatile const __u64 filter_protos[FILTER_PROTO_WORDS] = {};
+
+static inline __attribute__((always_inline)) bool
+addr_in_net(const struct in6_addr *a, __u32 i) {
+  return (a->in6_u.u6_addr32[0] & filter_nets[i].mask[0]) ==
+             filter_nets[i].addr[0] &&
+         (a->in6_u.u6_addr32[1] & filter_nets[i].mask[1]) ==
+             filter_nets[i].addr[1] &&
+         (a->in6_u.u6_addr32[2] & filter_nets[i].mask[2]) ==
+             filter_nets[i].addr[2] &&
+         (a->in6_u.u6_addr32[3] & filter_nets[i].mask[3]) ==
+             filter_nets[i].addr[3];
+}
+
+// filter_match reports whether key passes the filter: every enabled part
+// must match (AND), and within a part any entry may (OR). Ports only count
+// for TCP/UDP — other protocols pack metadata into the port fields.
+//
+// noinline keeps one copy per program instead of one per update_val /
+// detect_and_cache_l7 call site; key is always a stack pointer, which may
+// cross a BPF-to-BPF call (packet pointers may not).
+static __attribute__((noinline)) bool filter_match(const statkey *key) {
+  if (filter_protos_on &&
+      !(filter_protos[key->proto >> 6] & (1ULL << (key->proto & 63)))) {
+    return false;
+  }
+
+  if (filter_ports_on) {
+    if (key->proto != IPPROTO_TCP && key->proto != IPPROTO_UDP &&
+        key->proto != PROTO_TCP_RETX) {
+      return false;
+    }
+    __u16 sp = key->src_port, dp = key->dst_port;
+    if (!(filter_ports[sp >> 6] & (1ULL << (sp & 63))) &&
+        !(filter_ports[dp >> 6] & (1ULL << (dp & 63)))) {
+      return false;
+    }
+  }
+
+  if (filter_nets_cnt) {
+#pragma unroll
+    for (__u32 i = 0; i < FILTER_MAX_NETS; i++) {
+      if (i >= filter_nets_cnt) {
+        return false;
+      }
+      if (addr_in_net(&key->srcip, i) || addr_in_net(&key->dstip, i)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  return true;
+}
 
 // 5-tuple flow key (no PID/cgroup — flow-scoped). Explicit pad keeps layout stable.
 typedef struct flowkey_t {
@@ -293,6 +367,10 @@ detect_and_cache_l7(void *transport, void *data_end,
     return;
   }
 
+  if (filter_enabled && !filter_match(key)) {
+    return;
+  }
+
   flowkey fk = {};
   fk.srcip = key->srcip;
   fk.dstip = key->dstip;
@@ -335,6 +413,10 @@ static __attribute__((noinline)) void
 detect_and_cache_l7_skb(struct sk_buff *skb, __u32 payload_off,
                         const statkey *key) {
   if (aggregate_only) {
+    return;
+  }
+
+  if (filter_enabled && !filter_match(key)) {
     return;
   }
 
@@ -694,6 +776,11 @@ process_ip6(struct ipv6hdr *ip6, void *data_end, statkey *key) {
 
 static inline __attribute__((always_inline)) void update_val(statkey *key,
                                                              size_t size) {
+  // Folded at load time when no --host/--port/--proto filter is set.
+  if (filter_enabled && !filter_match(key)) {
+    return;
+  }
+
   // Grand total first: unconditional and eviction-proof. A PERCPU_ARRAY
   // lookup is a bounds check plus pointer arithmetic — no hashing — so the
   // cost in normal mode is noise, and keeping it always-on means the totals
@@ -747,7 +834,7 @@ process_l3(void *l3, void *data_end, __u16 proto_host, statkey *key) {
 }
 
 static inline __attribute__((always_inline)) void
-process_eth(void *data, void *data_end, __u64 pkt_len) {
+process_eth(void *data, void *data_end, __u64 pkt_len, __u8 dir) {
   struct ethhdr *eth = data;
 
   if (unlikely((void *)eth + sizeof(*eth) > data_end)) {
@@ -774,6 +861,7 @@ process_eth(void *data, void *data_end, __u64 pkt_len) {
   if (arp_enabled && h_proto == ETH_P_ARP) {
     statkey key;
     if (parse_arp(l3, data_end, &key)) {
+      key.dir = dir;
       update_val(&key, pkt_len);
     }
     return;
@@ -784,15 +872,16 @@ process_eth(void *data, void *data_end, __u64 pkt_len) {
     return;
   }
 
+  key.dir = dir;
   update_val(&key, pkt_len);
 }
 
 static inline __attribute__((always_inline)) void
-tc_process_packet(struct __sk_buff *skb) {
+tc_process_packet(struct __sk_buff *skb, __u8 dir) {
   void *data = (void *)(long)skb->data;
   void *data_end = (void *)(long)skb->data_end;
 
-  process_eth(data, data_end, skb->len);
+  process_eth(data, data_end, skb->len, dir);
 }
 
 static inline __attribute__((always_inline)) void
@@ -800,7 +889,7 @@ xdp_process_packet(struct xdp_md *xdp) {
   void *data = (void *)(long)xdp->data;
   void *data_end = (void *)(long)xdp->data_end;
 
-  process_eth(data, data_end, bpf_xdp_get_buff_len(xdp));
+  process_eth(data, data_end, bpf_xdp_get_buff_len(xdp), DIR_IN);
 }
 
 static inline __attribute__((always_inline)) bool

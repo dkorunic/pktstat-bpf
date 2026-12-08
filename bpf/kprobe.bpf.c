@@ -32,6 +32,7 @@ int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.dir = DIR_OUT;
   update_val(&key, size);
 
   return 0;
@@ -56,6 +57,7 @@ int BPF_KPROBE(tcp_cleanup_rbuf, struct sock *sk, int copied) {
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.dir = DIR_IN;
   update_val(&key, copied);
 
   return 0;
@@ -83,6 +85,7 @@ int BPF_KPROBE(ip_send_skb, struct net *net, struct sk_buff *skb) {
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.dir = DIR_OUT;
   update_val(&key, msglen);
 
   __u16 th_off = BPF_CORE_READ(skb, transport_header);
@@ -114,6 +117,7 @@ int BPF_KPROBE(ip6_send_skb, struct sk_buff *skb) {
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.dir = DIR_OUT;
   update_val(&key, msglen);
 
   __u16 th_off = BPF_CORE_READ(skb, transport_header);
@@ -142,6 +146,7 @@ int BPF_KPROBE(skb_consume_udp, struct sock *sk, struct sk_buff *skb, int len) {
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.dir = DIR_IN;
   update_val(&key, len);
 
   __u16 th_off = BPF_CORE_READ(skb, transport_header);
@@ -192,6 +197,7 @@ int BPF_KPROBE(__icmp_send, struct sk_buff *skb, __u8 type, __u8 code,
   size_t msglen =
       sizeof(struct icmphdr) + ihl_bytes + (payload > 8 ? 8 : payload);
 
+  key.dir = DIR_OUT;
   update_val(&key, msglen);
 
   return 0;
@@ -232,6 +238,7 @@ int BPF_KPROBE(icmp6_send, struct sk_buff *skb, __u8 type, __u8 code,
   __u32 body = orig_len < max_body ? orig_len : max_body;
   size_t msglen = sizeof(struct icmp6hdr) + body;
 
+  key.dir = DIR_OUT;
   update_val(&key, msglen);
 
   return 0;
@@ -253,6 +260,7 @@ int BPF_KPROBE(icmp_rcv, struct sk_buff *skb) {
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.dir = DIR_IN;
   update_val(&key, msglen);
 
   return 0;
@@ -274,6 +282,7 @@ int BPF_KPROBE(icmpv6_rcv, struct sk_buff *skb) {
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.dir = DIR_IN;
   update_val(&key, msglen);
 
   return 0;
@@ -303,6 +312,7 @@ int BPF_KPROBE(ip_local_out, struct net *net, struct sock *sk,
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.dir = DIR_OUT;
   update_val(&key, msglen);
 
   return 0;
@@ -332,6 +342,7 @@ int BPF_KPROBE(ip6_local_out, struct net *net, struct sock *sk,
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.dir = DIR_OUT;
   update_val(&key, msglen);
 
   return 0;
@@ -362,6 +373,7 @@ int BPF_KPROBE(ip_rcv, struct sk_buff *skb, struct net_device *dev,
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.dir = DIR_IN;
   update_val(&key, msglen);
 
   return 0;
@@ -391,6 +403,7 @@ int BPF_KPROBE(ipv6_rcv, struct sk_buff *skb, struct net_device *dev,
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.dir = DIR_IN;
   update_val(&key, msglen);
 
   return 0;
@@ -420,6 +433,7 @@ int BPF_KPROBE(tcp_retransmit_skb, struct sock *sk, struct sk_buff *skb) {
   key.cgroupid = get_current_cgroup_id();
 
   __u32 skb_len = BPF_CORE_READ(skb, len);
+  key.dir = DIR_OUT;
   update_val(&key, skb_len);
 
   return 0;

@@ -15,6 +15,7 @@ import (
 	"math"
 	"net/netip"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -182,6 +183,11 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 		if v.AppProto != "" {
 			sb.WriteString(", l7: ")
 			sb.WriteString(v.AppProto)
+		}
+
+		if v.Dir != "" {
+			sb.WriteString(", dir: ")
+			sb.WriteString(v.Dir)
 		}
 
 		switch v.Proto {
@@ -501,18 +507,59 @@ func netKey(a netip.Addr) string {
 // the table and the flag help text derived from the same source means a new
 // key never needs a matching edit in flags.go.
 var aggKeyFuncs = map[string]func(statEntry) string{
-	"cgroup":  func(e statEntry) string { return e.CGroup },
-	"comm":    func(e statEntry) string { return e.Comm },
-	"proto":   func(e statEntry) string { return e.Proto },
-	"srcip":   func(e statEntry) string { return e.SrcIP.String() },
-	"dstip":   func(e statEntry) string { return e.DstIP.String() },
-	"pid":     func(e statEntry) string { return strconv.FormatInt(int64(e.Pid), 10) },
-	"l7":      func(e statEntry) string { return e.AppProto },
-	"srcport": func(e statEntry) string { return portKey(e.Proto, e.SrcPort) },
-	"dstport": func(e statEntry) string { return portKey(e.Proto, e.DstPort) },
-	"srcnet":  func(e statEntry) string { return netKey(e.SrcIP) },
-	"dstnet":  func(e statEntry) string { return netKey(e.DstIP) },
-	"pair":    func(e statEntry) string { return e.SrcIP.String() + " -> " + e.DstIP.String() },
+	"cgroup":    func(e statEntry) string { return e.CGroup },
+	"comm":      func(e statEntry) string { return e.Comm },
+	"proto":     func(e statEntry) string { return e.Proto },
+	"srcip":     func(e statEntry) string { return e.SrcIP.String() },
+	"dstip":     func(e statEntry) string { return e.DstIP.String() },
+	"pid":       func(e statEntry) string { return strconv.FormatInt(int64(e.Pid), 10) },
+	"l7":        func(e statEntry) string { return e.AppProto },
+	"srcport":   func(e statEntry) string { return portKey(e.Proto, e.SrcPort) },
+	"dstport":   func(e statEntry) string { return portKey(e.Proto, e.DstPort) },
+	"srcnet":    func(e statEntry) string { return netKey(e.SrcIP) },
+	"dstnet":    func(e statEntry) string { return netKey(e.DstIP) },
+	"pair":      func(e statEntry) string { return e.SrcIP.String() + " -> " + e.DstIP.String() },
+	"dir":       func(e statEntry) string { return e.Dir },
+	"pod":       func(e statEntry) string { return podFromCgroup(e.CGroup) },
+	"container": func(e statEntry) string { return containerFromCgroup(e.CGroup) },
+}
+
+// Kubernetes and container runtimes encode identity in the cgroup path, for
+// example (systemd and cgroupfs drivers, then plain Docker):
+//
+//	/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1b2c..._4e5f.slice/cri-containerd-<64 hex>.scope
+//	/kubepods/besteffort/pod1b2c...-4e5f/<64 hex>
+//	/system.slice/docker-<64 hex>.scope
+//
+// The pod UID and container ID are all that is locally knowable; names need
+// the API server, so these keys print IDs that kubectl/crictl output matches.
+var (
+	podUIDRe      = regexp.MustCompile(`pod([0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12})`)
+	containerIDRe = regexp.MustCompile(`(?:^|[/-])([0-9a-f]{64})(?:\.scope)?$`)
+)
+
+// containerIDLen is the short ID length docker ps and crictl ps display.
+const containerIDLen = 12
+
+// podFromCgroup extracts the pod UID ("" when the path is not a pod's), with
+// the systemd driver's underscores restored to the canonical dashes.
+func podFromCgroup(path string) string {
+	m := podUIDRe.FindStringSubmatch(path)
+	if m == nil {
+		return ""
+	}
+
+	return strings.ReplaceAll(m[1], "_", "-")
+}
+
+// containerFromCgroup extracts the short container ID ("" for non-container cgroups).
+func containerFromCgroup(path string) string {
+	m := containerIDRe.FindStringSubmatch(path)
+	if m == nil {
+		return ""
+	}
+
+	return m[1][:containerIDLen]
 }
 
 // aggregateKeys returns the valid --aggregate-by names in stable order, for
@@ -675,81 +722,192 @@ func filterRows(rows []statEntry, keep func(statEntry) bool) []statEntry {
 	return slices.DeleteFunc(rows, func(e statEntry) bool { return !keep(e) })
 }
 
+// Load-time BPF filter capacities; must match FILTER_* in bpf/counter.h.
+const (
+	filterMaxNets    = 16
+	bitmapWordBits   = 64
+	filterPortWords  = 1 << 16 / bitmapWordBits
+	filterProtoWords = 256 / bitmapWordBits
+	byteHighBit      = 0x80
+)
+
+// flowFilterSpec is the parsed --host/--port/--proto filter. It drives both
+// the userland predicate (match) and the BPF-side copy (applyFlowFilter in
+// main.go); the BPF filter_match in bpf/counter_common.h must keep exactly
+// the semantics of match, which is the half the unit tests can reach.
+type flowFilterSpec struct {
+	ports    map[uint16]struct{}
+	protos   map[string]uint8 // canonical protoNames entry → IP protocol number
+	prefixes []netip.Prefix
+}
+
 // buildFlowFilter compiles the --host, --port and --proto flags into one
 // predicate. Each flag takes a comma-separated list and matches if any entry
 // does; flags combine with AND. Returns nil when no filter is set, so callers
 // can skip the per-row call entirely.
 func buildFlowFilter(hosts, ports, protos string) (func(statEntry) bool, error) {
-	var (
-		prefixes  []netip.Prefix
-		portSet   map[uint16]struct{}
-		protoList []string
-	)
+	f, err := parseFlowFilter(hosts, ports, protos)
+	if f == nil || err != nil {
+		return nil, err
+	}
 
-	for f := range strings.SplitSeq(hosts, ",") {
-		if f = strings.TrimSpace(f); f == "" {
+	return f.match, nil
+}
+
+// parseFlowFilter parses the filter flags; nil (and no error) means no filter.
+func parseFlowFilter(hosts, ports, protos string) (*flowFilterSpec, error) {
+	f := &flowFilterSpec{}
+
+	for h := range strings.SplitSeq(hosts, ",") {
+		if h = strings.TrimSpace(h); h == "" {
 			continue
 		}
 
-		p, err := parseHostOrPrefix(f)
+		p, err := parseHostOrPrefix(h)
 		if err != nil {
 			return nil, err
 		}
 
-		prefixes = append(prefixes, p)
+		f.prefixes = append(f.prefixes, p)
 	}
 
-	for f := range strings.SplitSeq(ports, ",") {
-		if f = strings.TrimSpace(f); f == "" {
+	if len(f.prefixes) > filterMaxNets {
+		return nil, fmt.Errorf("%w: %d given", errTooManyHosts, len(f.prefixes))
+	}
+
+	for p := range strings.SplitSeq(ports, ",") {
+		if p = strings.TrimSpace(p); p == "" {
 			continue
 		}
 
-		n, err := strconv.ParseUint(f, 10, 16)
+		n, err := strconv.ParseUint(p, 10, 16)
 		if err != nil {
-			return nil, fmt.Errorf("port %q: %w", f, err)
+			return nil, fmt.Errorf("port %q: %w", p, err)
 		}
 
-		if portSet == nil {
-			portSet = make(map[uint16]struct{})
+		if f.ports == nil {
+			f.ports = make(map[uint16]struct{})
 		}
 
-		portSet[uint16(n)] = struct{}{}
+		f.ports[uint16(n)] = struct{}{}
 	}
 
-	for f := range strings.SplitSeq(protos, ",") {
-		if f = strings.TrimSpace(f); f != "" {
-			protoList = append(protoList, f)
+	for p := range strings.SplitSeq(protos, ",") {
+		if p = strings.TrimSpace(p); p == "" {
+			continue
+		}
+
+		name, num, ok := lookupProto(p)
+		if !ok {
+			return nil, fmt.Errorf("%w: %q", errUnknownProto, p)
+		}
+
+		if f.protos == nil {
+			f.protos = make(map[string]uint8)
+		}
+
+		f.protos[name] = num
+	}
+
+	if f.prefixes == nil && f.ports == nil && f.protos == nil {
+		return nil, nil //nolint:nilnil // nil spec means "no filter"
+	}
+
+	return f, nil
+}
+
+var (
+	errTooManyHosts = fmt.Errorf("at most %d --host entries are supported", filterMaxNets)
+	errUnknownProto = errors.New("unknown protocol")
+)
+
+// lookupProto resolves a protocol name case-insensitively against the names
+// pktstat-bpf prints, returning the canonical name and its number.
+func lookupProto(name string) (string, uint8, bool) {
+	for i, n := range protoNames {
+		if n != "" && strings.EqualFold(n, name) {
+			return n, uint8(i), true
 		}
 	}
 
-	if prefixes == nil && portSet == nil && protoList == nil {
-		return nil, nil //nolint:nilnil // nil predicate means "no filter"
+	return "", 0, false
+}
+
+// match reports whether e passes the filter. Keep in lockstep with the BPF
+// filter_match.
+func (f *flowFilterSpec) match(e statEntry) bool {
+	if f.protos != nil {
+		if _, ok := f.protos[e.Proto]; !ok {
+			return false
+		}
 	}
 
-	return func(e statEntry) bool {
-		if prefixes != nil && !slices.ContainsFunc(prefixes, func(p netip.Prefix) bool {
-			return p.Contains(e.SrcIP) || p.Contains(e.DstIP)
-		}) {
+	if f.ports != nil {
+		if !hasL4Ports(e.Proto) {
 			return false
 		}
 
-		if portSet != nil {
-			if !hasL4Ports(e.Proto) {
-				return false
-			}
+		_, src := f.ports[e.SrcPort]
+		_, dst := f.ports[e.DstPort]
 
-			_, src := portSet[e.SrcPort]
-			_, dst := portSet[e.DstPort]
+		if !src && !dst {
+			return false
+		}
+	}
 
-			if !src && !dst {
-				return false
-			}
+	return f.prefixes == nil || slices.ContainsFunc(f.prefixes, func(p netip.Prefix) bool {
+		return p.Contains(e.SrcIP) || p.Contains(e.DstIP)
+	})
+}
+
+// bpfFilterNet mirrors the BPF filter_net struct. Byte arrays rather than the
+// generated [4]uint32 words keep the in6_addr byte order verbatim, so the
+// kernel's word-wise compare against key bytes is endian-independent.
+type bpfFilterNet struct {
+	Addr [16]byte
+	Mask [16]byte
+}
+
+// bpfNets renders the prefixes as pre-masked IPv4-mapped/IPv6 address and
+// mask pairs, matching how statkey stores addresses.
+func (f *flowFilterSpec) bpfNets() [filterMaxNets]bpfFilterNet {
+	var out [filterMaxNets]bpfFilterNet
+
+	for i, p := range f.prefixes {
+		bits := p.Bits()
+		if p.Addr().Is4() {
+			bits += 96 // ::ffff:0:0/96 prefix of the IPv4-mapped form
 		}
 
-		return protoList == nil || slices.ContainsFunc(protoList, func(p string) bool {
-			return strings.EqualFold(p, e.Proto)
-		})
-	}, nil
+		out[i].Addr = p.Masked().Addr().As16()
+
+		for b := range bits {
+			out[i].Mask[b/bitsPerByte] |= byteHighBit >> (b % bitsPerByte)
+		}
+	}
+
+	return out
+}
+
+// bpfPorts and bpfProtos render the sets as the BPF-side bitmaps.
+func (f *flowFilterSpec) bpfPorts() [filterPortWords]uint64 {
+	var out [filterPortWords]uint64
+
+	for p := range f.ports {
+		out[p/bitmapWordBits] |= 1 << (p % bitmapWordBits)
+	}
+
+	return out
+}
+
+func (f *flowFilterSpec) bpfProtos() [filterProtoWords]uint64 {
+	var out [filterProtoWords]uint64
+
+	for _, n := range f.protos {
+		out[n/bitmapWordBits] |= 1 << (n % bitmapWordBits)
+	}
+
+	return out
 }
 
 // parseHostOrPrefix accepts a bare address as a single-host prefix, so
@@ -782,6 +940,7 @@ type flowID struct {
 	SrcIP   netip.Addr
 	DstIP   netip.Addr
 	Proto   string
+	Dir     string
 	Comm    string
 	CGroup  string
 	Pid     int32
@@ -813,7 +972,7 @@ func flowDeltas(rows []statEntry, prev *map[flowID]flowCounters, dur float64, pa
 	for i := range rows {
 		e := &rows[i]
 		id := flowID{
-			SrcIP: e.SrcIP, DstIP: e.DstIP, Proto: e.Proto, Comm: e.Comm,
+			SrcIP: e.SrcIP, DstIP: e.DstIP, Proto: e.Proto, Dir: e.Dir, Comm: e.Comm,
 			CGroup: e.CGroup, Pid: e.Pid, SrcPort: e.SrcPort, DstPort: e.DstPort,
 		}
 		cur := flowCounters{bytes: e.Bytes, packets: e.Packets}

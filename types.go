@@ -18,6 +18,7 @@ type statEntry struct {
 	Comm     string     `json:"comm,omitempty"`
 	CGroup   string     `json:"cgroup,omitempty"`
 	AppProto string     `json:"appProto,omitempty"`
+	Dir      string     `json:"dir,omitempty"`
 	Bytes    uint64     `json:"bytes"`
 	Packets  uint64     `json:"packets"`
 	Bitrate  float64    `json:"bitrate"`

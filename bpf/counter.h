@@ -56,6 +56,18 @@
 #define PROTO_ARP_FAKE 254
 #define PROTO_TCP_RETX 253
 
+// statkey.dir: traffic direction relative to the observed host/interface.
+// 0 (DIR_UNKNOWN) only appears if a writer forgets to set it.
+#define DIR_UNKNOWN 0
+#define DIR_IN 1
+#define DIR_OUT 2
+
+// Load-time flow filter capacities; must match filterMaxNets/filterPortWords
+// in output.go.
+#define FILTER_MAX_NETS 16
+#define FILTER_PORT_WORDS 1024 // 65536-bit port bitmap
+#define FILTER_PROTO_WORDS 4   // 256-bit IP protocol bitmap
+
 // GRE flag bits (RFC 2784/2890). Stored in dst_port by parse_gre.
 #define GRE_FLAG_CHECKSUM 0x8000
 #define GRE_FLAG_KEY 0x2000

@@ -24,7 +24,7 @@ struct {
 } sock_info SEC(".maps");
 
 static inline __attribute__((always_inline)) void
-process_cgroup_skb(struct __sk_buff *skb) {
+process_cgroup_skb(struct __sk_buff *skb, __u8 dir) {
   void *data = (void *)(long)skb->data;
   void *data_end = (void *)(long)skb->data_end;
   __u64 pkt_len = skb->len;
@@ -52,6 +52,7 @@ process_cgroup_skb(struct __sk_buff *skb) {
     key.cgroupid = get_current_cgroup_id_v1();
   }
 
+  key.dir = dir;
   update_val(&key, pkt_len);
 }
 
@@ -85,14 +86,14 @@ int cgroup_sock_release(struct bpf_sock *sk) {
 
 SEC("cgroup_skb/ingress")
 int cgroup_skb_ingress(struct __sk_buff *skb) {
-  process_cgroup_skb(skb);
+  process_cgroup_skb(skb, DIR_IN);
 
   return ALLOW_PKT;
 }
 
 SEC("cgroup_skb/egress")
 int cgroup_skb_egress(struct __sk_buff *skb) {
-  process_cgroup_skb(skb);
+  process_cgroup_skb(skb, DIR_OUT);
 
   return ALLOW_PKT;
 }

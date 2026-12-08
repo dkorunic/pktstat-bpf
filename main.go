@@ -403,8 +403,11 @@ const percent = 100
 // cumulative and never reset (resetting would race with the programs), so
 // deltas are taken in userspace against the previous snapshot.
 //
-// A partial final interval is still reported when the run ends. When an
-// --exit-over* threshold trips, the run stops right after that report.
+// A partial final interval is still reported when the run ends, unless it is
+// shorter than half an interval: when the timeout lands right after a tick, a
+// millisecond-long window extrapolates one packet to ~1000 pps and could trip
+// --exit-over-pps on noise. When a threshold trips, the run stops right after
+// that report.
 func runInterval(ctx context.Context, pktCount, l7Map, totalCount *ebpf.Map, startTime time.Time) (bool, error) {
 	ticker := time.NewTicker(*interval)
 	defer ticker.Stop()
@@ -426,8 +429,13 @@ func runInterval(ctx context.Context, pktCount, l7Map, totalCount *ebpf.Map, sta
 		}
 
 		now := time.Now()
-		dur := max(now.Sub(last).Seconds(), minDuration)
+		elapsed := now.Sub(last)
+		dur := max(elapsed.Seconds(), minDuration)
 		last = now
+
+		if done && elapsed < *interval/2 {
+			return false, nil
+		}
 
 		if !*jsonOutput {
 			fmt.Printf("--- %s ---\n", now.Format(time.RFC3339))
@@ -516,6 +524,7 @@ func loadAndPatchSpec(name string, loader func() (*ebpf.CollectionSpec, error),
 	applyMaxEntries(spec)
 	applyArpEnabled(spec)
 	applyAggregateOnly(spec)
+	applyFlowFilter(spec)
 
 	return spec
 }
@@ -559,12 +568,56 @@ func applyMaxEntries(spec *ebpf.CollectionSpec) {
 }
 
 // aggregateTotalsOnly reports whether this run wants only the grand total.
-// --aggregate-by and the --host/--port/--proto filters are deliberately
-// excluded: grouping and filtering both need the per-flow rows, so they cannot
-// use the BPF-side counter and must fall back to summing pkt_count in
-// userspace.
+// --aggregate-by is deliberately excluded: grouping by cgroup/pid/comm needs
+// the per-flow rows, so it cannot use the BPF-side counter and must fall back
+// to summing pkt_count in userspace. Filters do not exclude it: the BPF
+// filter runs before the total_count bump, so the total is already filtered.
 func aggregateTotalsOnly() bool {
-	return *aggregate && aggregateKeyFn == nil && flowFilter == nil
+	return *aggregate && aggregateKeyFn == nil
+}
+
+// applyFlowFilter copies the --host/--port/--proto filter into the BPF-side
+// load-time constants, so filtered-out traffic is dropped before it touches
+// total_count, pkt_count or flow_app_proto. Specs without the variables (the
+// cgroup_mkdir tracer) are skipped; a failed Set on a spec that has them is
+// fatal, because counting unfiltered traffic would silently mislabel output.
+func applyFlowFilter(spec *ebpf.CollectionSpec) {
+	f := flowFilterCfg
+	if f == nil {
+		return
+	}
+
+	if _, ok := spec.Variables["filter_enabled"]; !ok {
+		return
+	}
+
+	set := func(name string, value any) {
+		v, ok := spec.Variables[name]
+		if !ok || v == nil {
+			log.Fatalf("Error: BPF spec lacks filter variable %q", name)
+		}
+
+		if err := v.Set(value); err != nil {
+			log.Fatalf("Error setting BPF filter variable %q: %v", name, err)
+		}
+	}
+
+	set("filter_enabled", uint8(1))
+
+	if f.prefixes != nil {
+		set("filter_nets_cnt", uint32(len(f.prefixes))) //nolint:gosec // capped at filterMaxNets
+		set("filter_nets", f.bpfNets())
+	}
+
+	if f.ports != nil {
+		set("filter_ports_on", uint8(1))
+		set("filter_ports", f.bpfPorts())
+	}
+
+	if f.protos != nil {
+		set("filter_protos_on", uint8(1))
+		set("filter_protos", f.bpfProtos())
+	}
 }
 
 // applyAggregateOnly patches the BPF-side aggregate_only toggle. When set, the

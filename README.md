@@ -47,8 +47,8 @@ flowchart TB
 
   subgraph ebpf["eBPF programs (bpf/*.c, embedded via bpf2go)"]
     direction TB
-    common["<b>counter_common.h</b> &#8212; shared parser core<br/>statkey / statvalue / flowkey<br/>pkt_count (PERCPU LRU) + flow_app_proto (LRU) maps<br/>sniff_app_proto · detect_and_cache_l7 (always_inline)<br/>detect_and_cache_l7_skb / extract_tcp_flowkey_skb (noinline)<br/>process_eth &#8594; process_ip4 / process_ip6<br/>parse_arp / parse_esp / parse_ah / parse_gre / parse_ospf<br/>process_l4_skb (noinline) · VLAN/QinQ unwrap<br/>load-time consts: cgrpfs_magic, arp_enabled"]
-    tc["<b>tc.bpf.c</b><br/>TCX ingress + egress<br/>kernel &#8805; 6.6"]
+    common["<b>counter_common.h</b> &#8212; shared parser core<br/>statkey / statvalue / flowkey<br/>pkt_count (PERCPU LRU) + flow_app_proto (LRU) maps<br/>sniff_app_proto · detect_and_cache_l7 (always_inline)<br/>detect_and_cache_l7_skb / extract_tcp_flowkey_skb (noinline)<br/>process_eth &#8594; process_ip4 / process_ip6<br/>parse_arp / parse_esp / parse_ah / parse_gre / parse_ospf<br/>process_l4_skb (noinline) · VLAN/QinQ unwrap<br/>load-time consts: cgrpfs_magic, arp_enabled,<br/>aggregate_only, filter_* (flow filter)"]
+    tc["<b>tc.bpf.c</b><br/>tc_ingress + tc_egress (TCX)<br/>kernel &#8805; 6.6"]
     xdp["<b>xdp.bpf.c</b><br/>ingress only<br/>kernel &#8805; 5.9"]
     kprobe["<b>kprobe.bpf.c</b><br/>14 kprobes<br/>(TCP / UDP / ICMP / IP)<br/>PID + cgroup attribution"]
     cskb["<b>cgroup_skb.bpf.c</b><br/>cgroup_skb ingress/egress<br/>sock_create / sock_release"]
@@ -180,6 +180,24 @@ The `bytes` and `packets` columns are **not directly comparable across capture m
 | KProbes (ESP/AH/GRE/OSPF) | `process_l4_skb` → IP payload length                          | L4 + payload (no IP/eth headers)     | TCP/UDP/ICMP are deliberately skipped on the `ip{,6}_{local_out,rcv}` hooks to avoid double-counting with the protocol-specific kprobes.                                                        |
 | KProbes (TCP retransmit)  | `skb->len` at `tcp_retransmit_skb`                            | TCP segment (header + data)          | Filed under synthetic proto `253` and displayed as a separate row; units differ from the surrounding `tcp_sendmsg` rows, which are app-payload bytes.                                           |
 
+### Direction
+
+Each row carries a `dir` field, `in` or `out`, so the two directions of a flow and upload versus download traffic can be told apart. Group by direction with `--aggregate-by dir`:
+
+```shell
+# Alert when a cgroup's upload or download alone exceeds 50 Mbps
+pktstat-bpf --cgroup /sys/fs/cgroup/mygroup --timeout 5s --aggregate-by dir --exit-over 50Mbps
+```
+
+| Mode | `in` | `out` |
+| ---- | ---- | ----- |
+| TC | TCX ingress program | TCX egress program |
+| XDP | always (ingress-only hook) | — |
+| cgroup_skb | `cgroup_skb/ingress` | `cgroup_skb/egress` |
+| KProbes | `tcp_cleanup_rbuf`, `skb_consume_udp`, `icmp{,v6}_rcv`, `ip{,v6}_rcv` | `tcp_sendmsg`, `tcp_retransmit_skb`, `ip{,6}_send_skb`, `__icmp_send`, `icmp6_send`, `ip{,6}_local_out` |
+
+In KProbes mode, UDP rows store the remote end as `src` and the local end as `dst` in both directions, so for UDP `dir` is the only thing that tells send from receive. Before this field existed, the two directions were merged into one row.
+
 ### What `packets` measures
 
 `packets` is incremented once per call to the BPF program (one `update_val` invocation), so its meaning also shifts with mode:
@@ -223,7 +241,7 @@ FLAGS
       --top UINT               show only the top N rows (0 = all) (default: 0)
       --no-arp                 disable ARP capture in TC/XDP modes (skips parse_arp dispatch)
   -a, --aggregate              if true, output aggregate totals instead of per-flow rows
-      --aggregate-by STRING    aggregate grouped by a key (implies --aggregate); one of: cgroup, comm, dstip, dstnet, dstport, l7, pair, pid, proto, srcip, srcnet, srcport
+      --aggregate-by STRING    aggregate grouped by a key (implies --aggregate); one of: cgroup, comm, container, dir, dstip, dstnet, dstport, l7, pair, pid, pod, proto, srcip, srcnet, srcport
       --exit-over STRING       exit with status 2 if the aggregate bitrate exceeds this threshold, e.g. 100Mbps (implies --aggregate)
       --exit-over-pps STRING   exit with status 2 if the aggregate packet rate exceeds this threshold, e.g. 50k (implies --aggregate)
       --host STRING            only show flows whose source or destination is in these comma-separated IPs/CIDRs
@@ -246,7 +264,12 @@ Every flag can also be set from an environment variable named `PKTSTAT_` plus th
 pktstat-bpf --host 10.0.0.0/8 --port 5432 --proto tcp
 ```
 
-`--host` accepts addresses and CIDR prefixes, matched against either end of the flow. `--port` only matches TCP and UDP, because ICMP, IPsec, GRE, OSPF and ARP use the port fields for other metadata. `--proto` takes the protocol names shown in the output, case-insensitive (`tcp`, `udp`, `icmpv4`, `ipv6-icmp`, `gre`, …). Filters apply in userspace: the kernel still counts every flow, so the filters cut the output, not the map churn.
+`--host` accepts addresses and CIDR prefixes, matched against either end of the flow. `--port` only matches TCP and UDP, because ICMP, IPsec, GRE, OSPF and ARP use the port fields for other metadata. `--proto` takes the protocol names shown in the output, case-insensitive (`tcp`, `udp`, `icmpv4`, `ipv6-icmp`, `gre`, `arp`, …), and an unknown name is rejected. `--host` accepts up to 16 entries.
+
+The filters are compiled into the eBPF programs at load time, so filtered-out traffic is dropped in the kernel before it is counted. That has three effects:
+- It never takes up `pkt_count` or `flow_app_proto` entries, which matters on a busy host where you only care about a few flows.
+- It costs little: protocols and ports are looked up in bitmaps, and only the host list is scanned.
+- `--aggregate` with a filter keeps the eviction-proof totals-only fast path, because the grand total is filtered too.
 
 When the per-flow map is too small for the number of flows, its LRU eviction discards flows together with their counters. pktstat-bpf compares the flow rows against its eviction-proof grand total, and when more than 1% of the bytes belong to no row it prints a warning on stderr (shown in the TUI status line too) suggesting a larger `--max-entries`.
 
@@ -316,7 +339,8 @@ Because no per-flow rows are materialised, a `--aggregate` total reports no `flo
 | Key | Groups by |
 | --- | --- |
 | `cgroup`, `comm`, `pid` | process attribution (KProbes and cgroup modes) |
-| `proto`, `l7` | L4 protocol, detected L7 protocol |
+| `proto`, `l7`, `dir` | L4 protocol, detected L7 protocol, direction (`in` / `out`) |
+| `pod`, `container` | Kubernetes pod UID and short (12-character) container ID, parsed from the cgroup path (KProbes and cgroup modes; systemd and cgroupfs drivers, containerd, CRI-O and Docker) |
 | `srcip`, `dstip`, `pair` | source address, destination address, or the `src -> dst` pair |
 | `srcnet`, `dstnet` | enclosing `/24` (IPv4) or `/64` (IPv6), which helps spot a DoS source spread over one network |
 | `srcport`, `dstport` | port with protocol, e.g. `443/TCP`; only TCP and UDP rows have one |
@@ -332,7 +356,7 @@ key: curl, bitrate: 6.00 Kbps, pps: 7.00, packets: 7, bytes: 750, flows: 2
 key: dig, bitrate: 2.00 Kbps, pps: 3.00, packets: 3, bytes: 250, flows: 1
 ```
 
-Grouping needs the per-flow rows to attribute traffic, so `--aggregate-by` keeps the normal capture path and sums in userspace. It therefore carries the same LRU caveat as regular output, and it *does* report `flows`. The same is true of `--aggregate` combined with `--host`, `--port` or `--proto`: filtering needs the per-flow rows too. Rows whose grouping field is empty — for example `--aggregate-by cgroup` in TC or XDP mode, which have no cgroup attribution — are collected under the key `unknown`.
+Grouping needs the per-flow rows to attribute traffic, so `--aggregate-by` keeps the normal capture path and sums in userspace. It therefore carries the same LRU caveat as regular output, and it *does* report `flows`. Rows whose grouping field is empty — for example `--aggregate-by cgroup` in TC or XDP mode, which have no cgroup attribution — are collected under the key `unknown`.
 
 A plain `--aggregate` is ignored with `--tui`, while `--aggregate-by` chooses the TUI's starting view.
 
@@ -345,7 +369,7 @@ By default, pktstat-bpf prints one report when the capture window closes. `--int
 pktstat-bpf --interval 10s --timeout 0 --json --aggregate-by srcnet --top 20
 ```
 
-In JSON mode each interval is one array on one line (JSON Lines). In plain mode each report starts with a `--- <RFC 3339 timestamp> ---` header. Flows with no traffic in an interval are left out, and when the run ends a final, partial interval is still printed. Remember the default `--timeout` of 10 minutes: pass `--timeout 0` to run indefinitely.
+In JSON mode each interval is one array on one line (JSON Lines). In plain mode each report starts with a `--- <RFC 3339 timestamp> ---` header. Flows with no traffic in an interval are left out. When the run ends, a final partial interval is printed only if it covers at least half an interval: rates over a few milliseconds are noise, and could trip a threshold on their own. Remember the default `--timeout` of 10 minutes: pass `--timeout 0` to run indefinitely.
 
 The kernel counters are cumulative and are never reset, because resetting them would race with the eBPF programs. pktstat-bpf instead subtracts the previous snapshot in userspace. When LRU eviction drops a flow and it reappears with a smaller counter, all of its new count is treated as traffic in the current interval.
 

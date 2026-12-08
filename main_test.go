@@ -6,6 +6,8 @@
 package main
 
 import (
+	"encoding/binary"
+	"strconv"
 	"testing"
 	"time"
 
@@ -414,5 +416,145 @@ func TestReadTotalsNilMap(t *testing.T) {
 
 	if _, err := readTotals(nil, time.Now()); err == nil {
 		t.Error("readTotals(nil) must return an error, not a zero row")
+	}
+}
+
+// withFilter installs a parsed --host/--port/--proto filter for the duration
+// of the test. Not parallel-safe, like withFlags.
+func withFilter(t *testing.T, hosts, ports, protos string) {
+	t.Helper()
+
+	saved := flowFilterCfg
+
+	t.Cleanup(func() { flowFilterCfg = saved })
+
+	f, err := parseFlowFilter(hosts, ports, protos)
+	if err != nil {
+		t.Fatalf("parseFlowFilter: %v", err)
+	}
+
+	flowFilterCfg = f
+}
+
+// The Go-side filter encodings must fill the BPF variables exactly; a size
+// drift between bpf/counter.h and output.go would make Set fail at load time
+// on a real host, so catch it here on every spec that carries the filter.
+func TestFilterVariableSizesMatchBPF(t *testing.T) {
+	t.Parallel()
+
+	var f flowFilterSpec
+
+	want := map[string]int{
+		"filter_nets":   binary.Size(f.bpfNets()),
+		"filter_ports":  binary.Size(f.bpfPorts()),
+		"filter_protos": binary.Size(f.bpfProtos()),
+	}
+
+	for i, load := range []func() (*ebpf.CollectionSpec, error){loadTc, loadXdp, loadKprobe, loadCgroupSkb} {
+		spec, err := load()
+		if err != nil {
+			t.Fatalf("spec %d: %v", i, err)
+		}
+
+		name := strconv.Itoa(i)
+
+		for v, size := range want {
+			vs, ok := spec.Variables[v]
+			if !ok {
+				t.Errorf("%s spec lacks %s", name, v)
+
+				continue
+			}
+
+			if int(vs.Size()) != size {
+				t.Errorf("%s %s is %d bytes, Go encodes %d", name, v, vs.Size(), size)
+			}
+		}
+	}
+}
+
+func TestApplyFlowFilterPatchesSpec(t *testing.T) { //nolint:paralleltest // mutates package-level flag globals
+	withFilter(t, "10.0.0.0/8,2001:db8::/32", "443", "tcp")
+
+	spec, err := loadTc()
+	if err != nil {
+		t.Fatalf("loadTc: %v", err)
+	}
+
+	applyFlowFilter(spec)
+
+	for name, want := range map[string]uint32{"filter_enabled": 1, "filter_ports_on": 1, "filter_protos_on": 1} {
+		var got uint8
+		if err := spec.Variables[name].Get(&got); err != nil || uint32(got) != want {
+			t.Errorf("%s = %d (err %v), want %d", name, got, err, want)
+		}
+	}
+
+	var cnt uint32
+	if err := spec.Variables["filter_nets_cnt"].Get(&cnt); err != nil || cnt != 2 {
+		t.Errorf("filter_nets_cnt = %d (err %v), want 2", cnt, err)
+	}
+
+	var ports [filterPortWords]uint64
+	if err := spec.Variables["filter_ports"].Get(&ports); err != nil {
+		t.Fatalf("filter_ports Get: %v", err)
+	}
+
+	if ports[443/64]&(1<<(443%64)) == 0 {
+		t.Error("port 443 bit not set in filter_ports")
+	}
+
+	var protos [filterProtoWords]uint64
+	if err := spec.Variables["filter_protos"].Get(&protos); err != nil || protos[0] != 1<<6 {
+		t.Errorf("filter_protos[0] = %#x (err %v), want only bit 6 (TCP)", protos[0], err)
+	}
+}
+
+func TestApplyFlowFilterOffLeavesDefault(t *testing.T) { //nolint:paralleltest // mutates package-level flag globals
+	withFilter(t, "", "", "")
+
+	spec, err := loadKprobe()
+	if err != nil {
+		t.Fatalf("loadKprobe: %v", err)
+	}
+
+	applyFlowFilter(spec)
+
+	var got uint8
+	if err := spec.Variables["filter_enabled"].Get(&got); err != nil || got != 0 {
+		t.Errorf("filter_enabled = %d (err %v), want 0 without filter flags", got, err)
+	}
+}
+
+// The cgroup_mkdir tracer has no filter; the patcher must skip it, not fatal.
+func TestApplyFlowFilterMissingVariableIsNoOp(t *testing.T) { //nolint:paralleltest // mutates package-level flag globals
+	withFilter(t, "10.0.0.1", "", "")
+
+	spec, err := loadCgroup()
+	if err != nil {
+		t.Fatalf("loadCgroup: %v", err)
+	}
+
+	applyFlowFilter(spec)
+}
+
+// statkey.dir must sit in the former tail padding: growing the key would
+// change pkt_count's KeySize and every per-flow row.
+func TestStatkeyDirKeepsKeySize(t *testing.T) {
+	t.Parallel()
+
+	spec, err := loadTc()
+	if err != nil {
+		t.Fatalf("loadTc: %v", err)
+	}
+
+	if got, want := int(spec.Maps["pkt_count"].KeySize), binary.Size(tcStatkey{}); got != want || got != 72 {
+		t.Errorf("pkt_count KeySize = %d, Go statkey = %d, want both 72", got, want)
+	}
+
+	for _, prog := range []string{"tc_ingress", "tc_egress"} {
+		if _, ok := spec.Programs[prog]; !ok {
+			t.Errorf("TC spec lacks program %q", prog)
+		}
 	}
 }

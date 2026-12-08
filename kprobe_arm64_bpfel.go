@@ -13,6 +13,12 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type kprobeFilterNet struct {
+	_    structs.HostLayout
+	Addr [4]uint32
+	Mask [4]uint32
+}
+
 type kprobeFlowkey struct {
 	_     structs.HostLayout
 	Srcip struct {
@@ -57,7 +63,8 @@ type kprobeStatkey struct {
 	SrcPort  uint16
 	DstPort  uint16
 	Proto    uint8
-	_        [7]byte
+	Dir      uint8
+	_        [6]byte
 }
 
 type kprobeStatvalue struct {
@@ -90,6 +97,13 @@ const (
 	kprobeVarAggregateOnly     = "aggregate_only"
 	kprobeVarArpEnabled        = "arp_enabled"
 	kprobeVarCgrpfsMagic       = "cgrpfs_magic"
+	kprobeVarFilterEnabled     = "filter_enabled"
+	kprobeVarFilterNets        = "filter_nets"
+	kprobeVarFilterNetsCnt     = "filter_nets_cnt"
+	kprobeVarFilterPorts       = "filter_ports"
+	kprobeVarFilterPortsOn     = "filter_ports_on"
+	kprobeVarFilterProtos      = "filter_protos"
+	kprobeVarFilterProtosOn    = "filter_protos_on"
 )
 
 // loadKprobe returns the embedded CollectionSpec for kprobe.
@@ -163,9 +177,16 @@ type kprobeMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type kprobeVariableSpecs struct {
-	AggregateOnly *ebpf.VariableSpec `ebpf:"aggregate_only"`
-	ArpEnabled    *ebpf.VariableSpec `ebpf:"arp_enabled"`
-	CgrpfsMagic   *ebpf.VariableSpec `ebpf:"cgrpfs_magic"`
+	AggregateOnly  *ebpf.VariableSpec `ebpf:"aggregate_only"`
+	ArpEnabled     *ebpf.VariableSpec `ebpf:"arp_enabled"`
+	CgrpfsMagic    *ebpf.VariableSpec `ebpf:"cgrpfs_magic"`
+	FilterEnabled  *ebpf.VariableSpec `ebpf:"filter_enabled"`
+	FilterNets     *ebpf.VariableSpec `ebpf:"filter_nets"`
+	FilterNetsCnt  *ebpf.VariableSpec `ebpf:"filter_nets_cnt"`
+	FilterPorts    *ebpf.VariableSpec `ebpf:"filter_ports"`
+	FilterPortsOn  *ebpf.VariableSpec `ebpf:"filter_ports_on"`
+	FilterProtos   *ebpf.VariableSpec `ebpf:"filter_protos"`
+	FilterProtosOn *ebpf.VariableSpec `ebpf:"filter_protos_on"`
 }
 
 // kprobeObjects contains all objects after they have been loaded into the kernel.
@@ -205,9 +226,16 @@ func (m *kprobeMaps) Close() error {
 //
 // It can be passed to loadKprobeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type kprobeVariables struct {
-	AggregateOnly *ebpf.Variable `ebpf:"aggregate_only"`
-	ArpEnabled    *ebpf.Variable `ebpf:"arp_enabled"`
-	CgrpfsMagic   *ebpf.Variable `ebpf:"cgrpfs_magic"`
+	AggregateOnly  *ebpf.Variable `ebpf:"aggregate_only"`
+	ArpEnabled     *ebpf.Variable `ebpf:"arp_enabled"`
+	CgrpfsMagic    *ebpf.Variable `ebpf:"cgrpfs_magic"`
+	FilterEnabled  *ebpf.Variable `ebpf:"filter_enabled"`
+	FilterNets     *ebpf.Variable `ebpf:"filter_nets"`
+	FilterNetsCnt  *ebpf.Variable `ebpf:"filter_nets_cnt"`
+	FilterPorts    *ebpf.Variable `ebpf:"filter_ports"`
+	FilterPortsOn  *ebpf.Variable `ebpf:"filter_ports_on"`
+	FilterProtos   *ebpf.Variable `ebpf:"filter_protos"`
+	FilterProtosOn *ebpf.Variable `ebpf:"filter_protos_on"`
 }
 
 // kprobePrograms contains all programs after they have been loaded into the kernel.

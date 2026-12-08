@@ -13,6 +13,12 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type cgroupSkbFilterNet struct {
+	_    structs.HostLayout
+	Addr [4]uint32
+	Mask [4]uint32
+}
+
 type cgroupSkbFlowkey struct {
 	_     structs.HostLayout
 	Srcip struct {
@@ -63,7 +69,8 @@ type cgroupSkbStatkey struct {
 	SrcPort  uint16
 	DstPort  uint16
 	Proto    uint8
-	_        [7]byte
+	Dir      uint8
+	_        [6]byte
 }
 
 type cgroupSkbStatvalue struct {
@@ -87,6 +94,13 @@ const (
 	cgroupSkbVarAggregateOnly      = "aggregate_only"
 	cgroupSkbVarArpEnabled         = "arp_enabled"
 	cgroupSkbVarCgrpfsMagic        = "cgrpfs_magic"
+	cgroupSkbVarFilterEnabled      = "filter_enabled"
+	cgroupSkbVarFilterNets         = "filter_nets"
+	cgroupSkbVarFilterNetsCnt      = "filter_nets_cnt"
+	cgroupSkbVarFilterPorts        = "filter_ports"
+	cgroupSkbVarFilterPortsOn      = "filter_ports_on"
+	cgroupSkbVarFilterProtos       = "filter_protos"
+	cgroupSkbVarFilterProtosOn     = "filter_protos_on"
 )
 
 // loadCgroupSkb returns the embedded CollectionSpec for cgroupSkb.
@@ -151,9 +165,16 @@ type cgroupSkbMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type cgroupSkbVariableSpecs struct {
-	AggregateOnly *ebpf.VariableSpec `ebpf:"aggregate_only"`
-	ArpEnabled    *ebpf.VariableSpec `ebpf:"arp_enabled"`
-	CgrpfsMagic   *ebpf.VariableSpec `ebpf:"cgrpfs_magic"`
+	AggregateOnly  *ebpf.VariableSpec `ebpf:"aggregate_only"`
+	ArpEnabled     *ebpf.VariableSpec `ebpf:"arp_enabled"`
+	CgrpfsMagic    *ebpf.VariableSpec `ebpf:"cgrpfs_magic"`
+	FilterEnabled  *ebpf.VariableSpec `ebpf:"filter_enabled"`
+	FilterNets     *ebpf.VariableSpec `ebpf:"filter_nets"`
+	FilterNetsCnt  *ebpf.VariableSpec `ebpf:"filter_nets_cnt"`
+	FilterPorts    *ebpf.VariableSpec `ebpf:"filter_ports"`
+	FilterPortsOn  *ebpf.VariableSpec `ebpf:"filter_ports_on"`
+	FilterProtos   *ebpf.VariableSpec `ebpf:"filter_protos"`
+	FilterProtosOn *ebpf.VariableSpec `ebpf:"filter_protos_on"`
 }
 
 // cgroupSkbObjects contains all objects after they have been loaded into the kernel.
@@ -195,9 +216,16 @@ func (m *cgroupSkbMaps) Close() error {
 //
 // It can be passed to loadCgroupSkbObjects or ebpf.CollectionSpec.LoadAndAssign.
 type cgroupSkbVariables struct {
-	AggregateOnly *ebpf.Variable `ebpf:"aggregate_only"`
-	ArpEnabled    *ebpf.Variable `ebpf:"arp_enabled"`
-	CgrpfsMagic   *ebpf.Variable `ebpf:"cgrpfs_magic"`
+	AggregateOnly  *ebpf.Variable `ebpf:"aggregate_only"`
+	ArpEnabled     *ebpf.Variable `ebpf:"arp_enabled"`
+	CgrpfsMagic    *ebpf.Variable `ebpf:"cgrpfs_magic"`
+	FilterEnabled  *ebpf.Variable `ebpf:"filter_enabled"`
+	FilterNets     *ebpf.Variable `ebpf:"filter_nets"`
+	FilterNetsCnt  *ebpf.Variable `ebpf:"filter_nets_cnt"`
+	FilterPorts    *ebpf.Variable `ebpf:"filter_ports"`
+	FilterPortsOn  *ebpf.Variable `ebpf:"filter_ports_on"`
+	FilterProtos   *ebpf.Variable `ebpf:"filter_protos"`
+	FilterProtosOn *ebpf.Variable `ebpf:"filter_protos_on"`
 }
 
 // cgroupSkbPrograms contains all programs after they have been loaded into the kernel.

@@ -175,6 +175,19 @@ func appProtoToString(p uint8) string {
 	return appProtoNames[p]
 }
 
+// dirNames indexes statkey.dir (DIR_* in bpf/counter.h); 0 means unknown.
+var dirNames = [...]string{"", "in", "out"}
+
+// dirToString returns "in"/"out", or "" for an unknown direction so that it
+// is omitted from output.
+func dirToString(d uint8) string {
+	if int(d) >= len(dirNames) {
+		return ""
+	}
+
+	return dirNames[d]
+}
+
 // bytesToAddr decodes the BPF-side in6_addr-shaped storage into a netip.Addr,
 // unmapping the v4-in-v6 prefix (::ffff:a.b.c.d) back to a 4-byte IPv4 address.
 func bytesToAddr(addr [16]byte) netip.Addr {
