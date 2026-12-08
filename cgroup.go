@@ -15,6 +15,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +42,14 @@ const (
 )
 
 var (
+	// cgroupRoot is the hierarchy walked to resolve ids, and paths are shown
+	// relative to it. Under v1 it must be the hierarchy the BPF side reads
+	// ids from, since each v1 hierarchy has its own id space. Set by
+	// setCgroupHierarchy before cGroupCacheInit.
+	cgroupRoot = CGroupRootPath
+	// cgroupHier filters cgroup_mkdir events to that hierarchy; -1 = any.
+	cgroupHier int32 = -1
+
 	// cGroupCache holds live cgroup id → path. Walks replace it wholesale
 	// (see cgroupInstall) so removed cgroups expire and a reused kernfs id
 	// cannot answer with the previous occupant's path.
@@ -200,7 +209,7 @@ func cGroupToPath(id uint64) string {
 
 	// Walk outside the cache lock so readers aren't blocked.
 	fresh := make(map[uint64]string, hint)
-	_ = cGroupWalk(CGroupRootPath, fresh)
+	_ = cGroupWalk(cgroupRoot, fresh)
 
 	cgroupInstall(fresh)
 
@@ -233,7 +242,7 @@ func cGroupCacheInit() {
 		clear(cGroupPending)
 		cGroupCacheLock.Unlock()
 
-		cgroupCacheRefresh(CGroupRootPath)
+		cgroupCacheRefresh(cgroupRoot)
 	})
 }
 
@@ -282,10 +291,8 @@ func cgroupCacheRefresh(dir string) {
 // The function takes a directory as an argument, which is the root of the cgroup filesystem. It walks the directory and its subdirectories, and for each subdirectory, it extracts the cgroup ID from the subdirectory's inode using `getInodeID`.
 // The function returns a mapping of cgroup IDs to their corresponding paths. If an error occurs during the walk, it is returned as the second argument.
 //
-// v1 caveat: /sys/fs/cgroup is tmpfs with one mount per subsystem, so this
-// mixes tmpfs inodes (subsystem roots) with kernfs ids from per-hierarchy id
-// spaces that can collide — last writer wins. Accepted: v2 has one id space,
-// and the BPF side only reports subsys[0] under v1.
+// Under v1 dir must be a single hierarchy (see setCgroupHierarchy): each has
+// its own id space, so walking all of /sys/fs/cgroup lets ids collide.
 //
 // The function is safe to call concurrently.
 func cGroupWalk(dir string, mapping map[uint64]string) error {
@@ -374,7 +381,7 @@ func cGroupWatcher(objs cgroupObjects) (*perf.Reader, error) {
 
 			// Lost samples → may have missed mkdirs; rebuild from FS.
 			if r.LostSamples > 0 {
-				cgroupCacheRefresh(CGroupRootPath)
+				cgroupCacheRefresh(cgroupRoot)
 
 				continue
 			}
@@ -383,9 +390,13 @@ func cGroupWatcher(objs cgroupObjects) (*perf.Reader, error) {
 				continue
 			}
 
-			path := bsliceToString(event.Path[:])
+			// v1: another hierarchy's ids would collide with ours.
+			if cgroupHier >= 0 && event.HierarchyId != cgroupHier {
+				continue
+			}
 
-			cgroupPath := strings.TrimPrefix(path, CGroupRootPath)
+			// The kernel reports the path from the hierarchy root.
+			cgroupPath := bsliceToString(event.Path[:])
 			if cgroupPath == "" {
 				cgroupPath = "/"
 			}
@@ -404,7 +415,7 @@ func cGroupWatcher(objs cgroupObjects) (*perf.Reader, error) {
 
 			// Outside the lock: the refresh takes it itself.
 			if overgrown {
-				cgroupCacheRefresh(CGroupRootPath)
+				cgroupCacheRefresh(cgroupRoot)
 			}
 		}
 	}()
@@ -452,4 +463,103 @@ func getCgroupFsMagic() (uint64, error) {
 	}
 
 	return 0, fmt.Errorf("unknown cgroup magic type %v", stat.Type)
+}
+
+// setCgroupHierarchy points the cgroup cache at the hierarchy whose ids the
+// BPF side reports. v2 has one hierarchy and needs nothing. Under v1 the
+// BPF side reads task->cgroups->subsys[0] (subsys0 true), whose hierarchy is
+// found from /proc/cgroups and /proc/self/mountinfo; cgroup mode without
+// that walk (subsys0 false) reports the socket's v2 cgroup instead.
+func setCgroupHierarchy(magic uint64, subsys0 bool) {
+	if magic == Cgroup2FsMagic {
+		return
+	}
+
+	hier := int32(0)
+	name := ""
+
+	if subsys0 {
+		var err error
+
+		name, hier, err = firstCgroupSubsys("/proc/cgroups")
+		if err != nil {
+			log.Printf("Unable to read /proc/cgroups, cgroup paths may be wrong: %v", err)
+
+			return
+		}
+	}
+
+	root, err := cgroupMount("/proc/self/mountinfo", name, hier)
+	if err != nil {
+		log.Printf("Unable to find the cgroup hierarchy of %q, cgroup paths may be wrong: %v", name, err)
+
+		return
+	}
+
+	cgroupRoot, cgroupHier = root, hier
+}
+
+var (
+	errNoCgroupSubsys   = errors.New("no subsystems listed")
+	errCgroupNotMounted = errors.New("hierarchy not mounted")
+)
+
+// cgroupV1FsType is the mountinfo fstype of a cgroup v1 hierarchy.
+const cgroupV1FsType = "cgroup"
+
+// firstCgroupSubsys returns the subsystem with id 0 (the first row of
+// /proc/cgroups, which lists them in id order) and its hierarchy id; 0
+// means it is bound to the v2 hierarchy.
+func firstCgroupSubsys(file string) (string, int32, error) {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return "", 0, err
+	}
+
+	for line := range strings.Lines(string(b)) {
+		f := strings.Fields(line)
+		if len(f) < 2 || strings.HasPrefix(f[0], "#") {
+			continue
+		}
+
+		h, err := strconv.ParseInt(f[1], 10, 32)
+		if err != nil {
+			return "", 0, fmt.Errorf("bad hierarchy %q: %w", f[1], err)
+		}
+
+		return f[0], int32(h), nil
+	}
+
+	return "", 0, errNoCgroupSubsys
+}
+
+// cgroupMount finds the mount point of a hierarchy in mountinfo: the cgroup2
+// mount for hierarchy 0, else the v1 cgroup mount whose options name subsys.
+func cgroupMount(file, subsys string, hier int32) (string, error) {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return "", err
+	}
+
+	for line := range strings.Lines(string(b)) {
+		// mount-id parent major:minor root mount-point opts [tags] - fstype source super-opts
+		pre, post, ok := strings.Cut(line, " - ")
+		if !ok {
+			continue
+		}
+
+		f, g := strings.Fields(pre), strings.Fields(post)
+		if len(f) < 5 || len(g) < 3 {
+			continue
+		}
+
+		switch {
+		case hier == 0 && g[0] == "cgroup2":
+			return f[4], nil
+		case hier != 0 && g[0] == cgroupV1FsType && slices.Contains(strings.Split(g[2], ","), subsys):
+			return f[4], nil
+		}
+	}
+
+	return "", errCgroupNotMounted
 }

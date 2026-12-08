@@ -231,6 +231,7 @@ func startTC(objs tcObjects, ifaces []*net.Interface, links []link.Link) []link.
 type cgroupCompat struct {
 	sockCreate  bool // sock_info can be filled: PID/comm attribution works
 	sockRelease bool // cgroup/sock_release exists (5.9)
+	taskHelper  bool // cgroup v1 ids come from the subsys[0] walk
 }
 
 // applyCgroupCompat adapts the cgroup spec to older kernels, where these
@@ -242,12 +243,14 @@ type cgroupCompat struct {
 //   - no cgroup/sock_release hook (before 5.9): loads that program as a
 //     sock_create one, never attached; sock_info then ages out by LRU.
 func applyCgroupCompat(spec *ebpf.CollectionSpec) cgroupCompat {
-	c := cgroupCompat{sockCreate: true, sockRelease: haveSockRelease()}
+	c := cgroupCompat{sockCreate: true, sockRelease: haveSockRelease(), taskHelper: true}
 
 	if features.HaveProgramHelper(ebpf.CGroupSKB, asm.FnGetCurrentTask) != nil ||
 		features.HaveProgramHelper(ebpf.CGroupSock, asm.FnGetCurrentTask) != nil {
 		log.Printf("Kernel lacks bpf_get_current_task for cgroup programs: no cgroup v1 paths or netns in cgroup mode")
 		setSpecFlag(spec, "task_helper_ok", 0)
+
+		c.taskHelper = false
 	}
 
 	if features.HaveProgramHelper(ebpf.CGroupSock, asm.FnGetSocketCookie) != nil {

@@ -149,6 +149,7 @@ func run() int {
 
 		trackPrograms(&objsCgroup)
 
+		setCgroupHierarchy(cgroupFsMagic, compat.taskHelper)
 		cGroupCacheInit()
 
 		links = startCgroup(objsCgroupSkb, *useCGroup, compat, links)
@@ -200,6 +201,7 @@ func run() int {
 
 		trackPrograms(&objsCgroup)
 
+		setCgroupHierarchy(cgroupFsMagic, true)
 		cGroupCacheInit()
 
 		links = startKProbes(kprobeHooks(&objsKprobe), links)

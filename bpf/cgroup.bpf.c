@@ -17,6 +17,10 @@
 typedef struct cgroup_event_t {
   char path[PATH_MAX];
   __u64 cgroupid;
+  // Under cgroup v1 every hierarchy has its own id space; Go keeps only
+  // events from the hierarchy the counters report (v2 is hierarchy 0).
+  __s32 hierarchy_id;
+  __u32 _pad;
 } cgroupevent;
 
 // Per-CPU PATH_MAX scratch (too large for stack).
@@ -52,6 +56,8 @@ int trace_cgroup_mkdir(struct bpf_raw_tracepoint_args *ctx) {
   // architectures whose kernel and user address spaces do not overlap.
   bpf_probe_read_kernel_str(val->path, PATH_MAX, path);
   val->cgroupid = cgroupid;
+  val->hierarchy_id = BPF_CORE_READ(dst_cgrp, root, hierarchy_id);
+  val->_pad = 0;
 
   bpf_perf_event_output(ctx, &perf_cgroup_event, BPF_F_CURRENT_CPU, val,
                         sizeof(cgroupevent));

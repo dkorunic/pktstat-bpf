@@ -367,3 +367,75 @@ func TestCGroupToPathPre55ID(t *testing.T) { //nolint:paralleltest // mutates th
 		t.Errorf("cGroupToPath(%d) = %q, want exact match %q", bpfID, got, want)
 	}
 }
+
+// Real /proc layouts from an Ubuntu 20.04 (5.4) hybrid host.
+//
+//nolint:dupword // mountinfo repeats fstype as source
+const (
+	testProcCgroups = `#subsys_name	hierarchy	num_cgroups	enabled
+cpuset	6	1	1
+cpu	3	96	1
+cpuacct	3	96	1
+memory	9	143	1
+`
+	testMountinfo = `25 30 0:23 / /sys rw,nosuid,nodev,noexec,relatime shared:7 - sysfs sysfs rw
+31 25 0:26 / /sys/fs/cgroup ro,nosuid,nodev,noexec shared:9 - tmpfs tmpfs ro,mode=755
+32 31 0:27 / /sys/fs/cgroup/unified rw,nosuid,nodev,noexec,relatime shared:10 - cgroup2 cgroup2 rw,nsdelegate
+37 31 0:32 / /sys/fs/cgroup/cpu,cpuacct rw,nosuid,nodev,noexec,relatime shared:15 - cgroup cgroup rw,cpu,cpuacct
+41 31 0:36 / /sys/fs/cgroup/cpuset rw,nosuid,nodev,noexec,relatime shared:19 - cgroup cgroup rw,cpuset
+`
+)
+
+func writeTestFile(t *testing.T, body string) string {
+	t.Helper()
+
+	p := filepath.Join(t.TempDir(), "f")
+
+	err := os.WriteFile(p, []byte(body), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return p
+}
+
+func TestFirstCgroupSubsys(t *testing.T) {
+	t.Parallel()
+
+	name, hier, err := firstCgroupSubsys(writeTestFile(t, testProcCgroups))
+	if err != nil || name != "cpuset" || hier != 6 {
+		t.Errorf("firstCgroupSubsys = %q, %d, %v; want cpuset, 6, nil", name, hier, err)
+	}
+
+	_, _, err = firstCgroupSubsys(writeTestFile(t, "#subsys_name\thierarchy\n"))
+	if err == nil {
+		t.Error("firstCgroupSubsys on an empty table: want error")
+	}
+}
+
+func TestCgroupMount(t *testing.T) {
+	t.Parallel()
+
+	mi := writeTestFile(t, testMountinfo)
+
+	for _, tc := range []struct {
+		subsys string
+		want   string
+		hier   int32
+	}{
+		{"cpuset", "/sys/fs/cgroup/cpuset", 6},
+		// "cpu" must not match the "cpuset" mount, nor "cpuacct" by prefix.
+		{"cpu", "/sys/fs/cgroup/cpu,cpuacct", 3},
+		{"", "/sys/fs/cgroup/unified", 0},
+	} {
+		got, err := cgroupMount(mi, tc.subsys, tc.hier)
+		if err != nil || got != tc.want {
+			t.Errorf("cgroupMount(%q, %d) = %q, %v; want %q", tc.subsys, tc.hier, got, err, tc.want)
+		}
+	}
+
+	_, err := cgroupMount(mi, "memory", 9)
+	if err == nil {
+		t.Error("cgroupMount for an unmounted hierarchy: want error")
+	}
+}

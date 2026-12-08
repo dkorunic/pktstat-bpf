@@ -14,9 +14,11 @@ import (
 )
 
 type cgroupCgroupevent struct {
-	_        structs.HostLayout
-	Path     [4096]int8
-	Cgroupid uint64
+	_           structs.HostLayout
+	Path        [4096]int8
+	Cgroupid    uint64
+	HierarchyId int32
+	Pad         uint32
 }
 
 // Names of all BPF objects in the ELF.
