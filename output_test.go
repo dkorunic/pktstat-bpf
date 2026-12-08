@@ -1416,12 +1416,12 @@ func TestAggKeysPortsAndNets(t *testing.T) {
 func TestParseFlowFilterRejects(t *testing.T) {
 	t.Parallel()
 
-	if _, err := parseFlowFilter("", "", "tcp,nosuchproto"); !errors.Is(err, errUnknownProto) {
+	if _, err := parseFlowFilter("", "", "tcp,nosuchproto", nil); !errors.Is(err, errUnknownProto) {
 		t.Errorf("unknown proto: err = %v, want errUnknownProto", err)
 	}
 
 	hosts := strings.Repeat("10.0.0.1,", filterMaxNets) + "10.0.0.2"
-	if _, err := parseFlowFilter(hosts, "", ""); !errors.Is(err, errTooManyHosts) {
+	if _, err := parseFlowFilter(hosts, "", "", nil); !errors.Is(err, errTooManyHosts) {
 		t.Errorf("%d hosts: err = %v, want errTooManyHosts", filterMaxNets+1, err)
 	}
 }
@@ -1442,7 +1442,7 @@ func TestLookupProto(t *testing.T) {
 func TestFlowFilterBPFNets(t *testing.T) {
 	t.Parallel()
 
-	f, err := parseFlowFilter("192.168.7.9/16,2001:db8::/33", "", "")
+	f, err := parseFlowFilter("192.168.7.9/16,2001:db8::/33", "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1471,7 +1471,7 @@ func TestFlowFilterBPFNets(t *testing.T) {
 func TestFlowFilterBPFBitmaps(t *testing.T) {
 	t.Parallel()
 
-	f, err := parseFlowFilter("", "0,65535,80", "udp,arp")
+	f, err := parseFlowFilter("", "0,65535,80", "udp,arp", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

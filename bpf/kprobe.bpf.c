@@ -144,6 +144,7 @@ int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
     bpf_get_current_comm(&key.comm, sizeof(key.comm));
   }
   key.cgroupid = get_current_cgroup_id();
+  key.netns = sk_netns(sk);
   key.dir = DIR_OUT;
 
   __u64 tid = bpf_get_current_pid_tgid();
@@ -239,6 +240,7 @@ int BPF_KPROBE(tcp_cleanup_rbuf, struct sock *sk, int copied) {
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.netns = sk_netns(sk);
   key.dir = DIR_IN;
   update_val(&key, consumed);
 
@@ -267,6 +269,7 @@ int BPF_KPROBE(ip_send_skb, struct net *net, struct sk_buff *skb) {
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.netns = net_inum(net);
   key.dir = DIR_OUT;
   update_val(&key, msglen);
 
@@ -299,6 +302,7 @@ int BPF_KPROBE(ip6_send_skb, struct sk_buff *skb) {
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.netns = sk_netns(sk);
   key.dir = DIR_OUT;
   update_val(&key, msglen);
 
@@ -329,6 +333,7 @@ int BPF_KPROBE(skb_consume_udp, struct sock *sk, struct sk_buff *skb, int len) {
   }
   key.cgroupid = get_current_cgroup_id();
 
+  key.netns = sk_netns(sk);
   key.dir = DIR_IN;
   update_val(&key, len);
 
@@ -350,6 +355,7 @@ int BPF_KPROBE(icmp_rcv, struct sk_buff *skb) {
   if (unlikely(msglen == 0))
     return 0;
 
+  key.netns = skb_netns(skb);
   key.dir = DIR_IN;
   update_val(&key, msglen);
 
@@ -367,6 +373,7 @@ int BPF_KPROBE(icmpv6_rcv, struct sk_buff *skb) {
   if (unlikely(msglen == 0))
     return 0;
 
+  key.netns = skb_netns(skb);
   key.dir = DIR_IN;
   update_val(&key, msglen);
 
@@ -392,6 +399,7 @@ int BPF_KPROBE(ip_local_out, struct net *net, struct sock *sk,
 
   attribute_sender(skb, &key);
 
+  key.netns = net_inum(net);
   key.dir = DIR_OUT;
   update_val(&key, msglen);
 
@@ -417,6 +425,7 @@ int BPF_KPROBE(ip6_local_out, struct net *net, struct sock *sk,
 
   attribute_sender(skb, &key);
 
+  key.netns = net_inum(net);
   key.dir = DIR_OUT;
   update_val(&key, msglen);
 
@@ -447,6 +456,7 @@ int BPF_KPROBE(ip_output, struct net *net, struct sock *sk,
 
   attribute_sender(skb, &key);
 
+  key.netns = net_inum(net);
   key.dir = DIR_OUT;
   update_val(&key, msglen);
 
@@ -472,6 +482,7 @@ int BPF_KPROBE(ip6_output, struct net *net, struct sock *sk,
 
   attribute_sender(skb, &key);
 
+  key.netns = net_inum(net);
   key.dir = DIR_OUT;
   update_val(&key, msglen);
 
@@ -496,6 +507,7 @@ int BPF_KPROBE(ip_rcv, struct sk_buff *skb, struct net_device *dev,
   }
 
   // Softirq, before any socket lookup: no pid/comm/cgroup to give.
+  key.netns = skb_netns(skb);
   key.dir = DIR_IN;
   update_val(&key, msglen);
 
@@ -520,6 +532,7 @@ int BPF_KPROBE(ipv6_rcv, struct sk_buff *skb, struct net_device *dev,
   }
 
   // Softirq, before any socket lookup: no pid/comm/cgroup to give.
+  key.netns = skb_netns(skb);
   key.dir = DIR_IN;
   update_val(&key, msglen);
 
@@ -550,6 +563,7 @@ int BPF_KPROBE(tcp_retransmit_skb, struct sock *sk, struct sk_buff *skb) {
   key.cgroupid = get_current_cgroup_id();
 
   __u32 skb_len = BPF_CORE_READ(skb, len);
+  key.netns = sk_netns(sk);
   key.dir = DIR_OUT;
   update_val(&key, skb_len);
 

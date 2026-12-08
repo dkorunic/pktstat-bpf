@@ -28,7 +28,7 @@ GOTMPDIR=/root/tmp go test ./...                       # run all Go unit tests
 GOTMPDIR=/root/tmp go test -run TestOSPFTypeName ./... # run a single test
 ```
 
-Tests live in six files:
+Tests live in seven files (`netns_test.go` covers `--mark`/`--netns` parsing, the netns filter and drop-reason names):
 - `helpers_test.go` — protocol decoder helpers (`ospfTypeName`, `arpOpName`, `greInnerName`).
 - `main_test.go` — load-time spec patching (`applyMaxEntries`, `applyArpEnabled`, `applyCgrpfsMagic`, `applyAggregateOnly`, `applyFlowFilter`) and BPF map shape assertions, including that the Go filter encodings exactly fill the `filter_*` variables and that `statkey` stays 72 bytes. These parse the embedded ELF via the `load*` functions, so they run on any OS without a kernel.
 - `map_test.go` — per-CPU collapse, flowkey derivation, and L7 reconciliation.
@@ -49,6 +49,7 @@ pktstat-bpf is a Linux eBPF packet statistics tool with two layers:
 - `bpf/xdp.bpf.c` — XDP (ingress only) counter program.
 - `bpf/kprobe.bpf.c` — per-process TCP/UDP/ICMP/IP-layer KProbes with PID + CGroup tracking; uses `process_l4_skb` and `sniff_tcp_skb` from `counter_common.h`.
 - `bpf/cgroup_skb.bpf.c` — CGroup SKB ingress/egress + `inet_sock_create` / `inet_sock_release` for PID attribution.
+- `bpf/drop.bpf.c` — `--drops` mode: `tracepoint/skb/kfree_skb`, parses the dying skb with `drop_parse` and counts it through the normal `update_val`/`pkt_count` path. The statkey `pid` slot carries the `skb_drop_reason` (`addStats` maps it to `statEntry.Reason` when `dropsView`); names come from the kernel's BTF enum at runtime (`loadDropReasons` in `netns.go`). `SKB_CONSUMED` is skipped. Shares `counter_common.h`, so filters, `--aggregate` and thresholds work unchanged; `flow_app_proto` is shrunk to 1 entry at load since nothing writes it.
 - `bpf/cgroup.bpf.c` — raw tracepoint on `cgroup_mkdir` that pushes new cgroup path events to userspace via a perf buffer; shared by KProbes and CGroup modes.
 
 **Userland layer (Go, root package `main`):**
@@ -60,6 +61,7 @@ pktstat-bpf is a Linux eBPF packet statistics tool with two layers:
 - `output.go` — `processMap`, sort functions, `outputPlain`/`outputJSON`, bitrate formatting, the `MarshalJSON` override that decodes protocol-packed port fields into named JSON keys, `aggregateStats` and the `aggKeyFuncs` table (adding a key there is all `--aggregate-by` needs), the flow filter, and `flowDeltas` for `--interval`.
 - `tui.go` — rivo/tview TUI refreshed on `--refresh` interval. Column `l7` (index 4) shows the `AppProto` field, `dir` is index 5. `tuiState` holds the atomics shared between the input handler and the updater goroutine (sort, grouping, pause, `/` text filter). The grouped view (`a`) reuses the per-flow cell pool, filling the leading cells and blanking the rest.
 - `flags.go` — flag parsing via `peterbourgon/ff/v4`; exposes package-level pointers (`useXDP`, `useKProbes`, `useCGroup`, `maxEntries`, `noARP`, …). Validation that would otherwise land in `main` happens here: `--aggregate-by` resolves to `aggregateKeyFn`, `--exit-over` / `--exit-over-pps` parse to `exitOverBps` / `exitOverPPSVal`, and `--host/--port/--proto` compile to `flowFilter`, all failing fast on a typo rather than after the capture window has elapsed. The thresholds and `--aggregate-by` imply `--aggregate`. Flag errors go to stderr (`fatalFlagf`) so they never mix with `--json` output on stdout. Every flag can also be set from a `PKTSTAT_*` environment variable (`ff.WithEnvVarPrefix`).
+- `netns.go` — `--netns` parsing (`parseNetnsList`: name, inode or path → inode via `stat`), `/run/netns` name cache (`readNetnsNames`, re-read per map read; PID 1's namespace is labelled `init`), `netnsLabel`, `--mark` parsing, and drop-reason names.
 - `types.go` — `statEntry` (per-flow stats, includes `AppProto string`) and `kprobeHook`.
 - `helpers.go` — `bytesToAddr`, `protoToString` (with `protoNames` table), `findFirstEtherIface`, protocol-decoder helpers `ospfTypeName`/`arpOpName`/`greInnerName`, and the `appProto*` constants + `appProtoToString` for L7 display.
 - `init.go` — version variables (`GitTag`, `GitCommit`, `GitDirty`, `BuildTime`) injected at link time.
@@ -67,7 +69,7 @@ pktstat-bpf is a Linux eBPF packet statistics tool with two layers:
 
 ### Cross-cutting patterns
 
-- **Canonical map types**. `map.go` reads `pkt_count` using `tcStatkey`/`tcStatvalue` even in XDP/KProbes/CGroup modes. All five generated object packages declare structurally identical Go structs because they all include `bpf/counter_common.h`, so a single iteration path serves every mode. Keep these structs in sync if you ever split the C header.
+- **Canonical map types**. `map.go` reads `pkt_count` using `tcStatkey`/`tcStatvalue` even in XDP/KProbes/CGroup modes. All generated object packages that include `counter_common.h` (tc, xdp, kprobe, cgroupSkb, drop) declare structurally identical Go structs because they all include `bpf/counter_common.h`, so a single iteration path serves every mode. Keep these structs in sync if you ever split the C header.
 - **Per-CPU read collapse**. `pkt_count` is `BPF_MAP_TYPE_LRU_PERCPU_HASH`: every lookup returns `possibleCPUs` slots. `sumPerCPUValue` aggregates them — don't read raw slots into a scalar without summing.
 - **L7 detection dual implementation**. `sniff_app_proto` in `bpf/counter_common.h` and `sniffAppProtoGo` in `sniff_test.go` must remain byte-identical. The BPF path (TC/XDP) uses `detect_and_cache_l7` with direct packet access; the KProbe path uses `detect_and_cache_l7_skb` + `bpf_probe_read_kernel`. Both write to `flow_app_proto` under `BPF_NOEXIST` — concurrent writers for the same flow always produce the same value so races are harmless.
 - **flow_app_proto map**. `BPF_MAP_TYPE_LRU_HASH` (non-per-CPU), keyed by `tcFlowkey` (5-tuple: srcip/dstip/src_port/dst_port/proto + 3-byte explicit pad). `applyMaxEntries` patches it alongside `pkt_count` and `sock_info`. In KProbes mode, L7 is cached from either the send (`tcp_sendmsg`, `ip_local_out`) or receive (`ip_rcv`) path; `addStats` in `map.go` tries the reverse-direction key on a miss to reconcile this.
@@ -79,15 +81,17 @@ pktstat-bpf is a Linux eBPF packet statistics tool with two layers:
   - `applyAggregateOnly` — set by `--aggregate` (grand total only). Folds away every per-flow write: the `pkt_count` hash update, `detect_and_cache_l7`, `detect_and_cache_l7_skb`, and `sniff_tcp_skb`. **Not** applied for `--aggregate-by`, which needs the per-flow rows to group by and therefore keeps the normal capture path — see `aggregateTotalsOnly()`.
   - `applyFlowFilter` — copies `--host/--port/--proto` (`flowFilterCfg`) into `filter_enabled`, `filter_nets[16]` (pre-masked address/mask pairs in `in6_addr` byte order, IPv4 as mapped `/96+n`), the 65536-bit `filter_ports` and 256-bit `filter_protos` bitmaps. Fatal on a failed `Set`: counting unfiltered traffic would silently mislabel output.
 - **Flow filter dual implementation**. BPF `filter_match` (in `counter_common.h`, `noinline`) and Go `flowFilterSpec.match` (in `output.go`) must keep identical semantics: AND across flags, OR within one, ports only for TCP/UDP/TCP-RETX, host matches either end. The BPF side runs at the top of `update_val` — *before* the `total_count` bump — and in both L7 cachers, so `aggregateTotalsOnly()` stays valid with a filter. The userland predicate is still applied to rows as a safety net. Capacities (`FILTER_*` in `counter.h`) must match the Go `filter*` constants; `TestFilterVariableSizesMatchBPF` catches drift.
+- **Network namespace**. `statkey.netns` (u32 inode) sits in the last tail padding after `dir`, so the key is still 72 bytes — there is no padding left now. KProbes hooks fill it from the hook's `struct net *`, the socket, or `skb->dev` (`net_inum` / `sk_netns` / `skb_netns`); cgroup mode records it in `sock_info` at `cgroup/sock_create` (creator task's netns), so accepted and pre-existing sockets have none; TC/XDP leave it 0 and `--netns` is rejected there. `--netns` is part of the flow filter (`filter_netns[FILTER_MAX_NETNS]` in BPF, `flowFilterSpec.netns` in Go). `sniff_tcp_skb` sets it too, or a `--netns` filter would block L7 caching. Plain output omits the tool's own namespace (`selfNetns`).
+- **`--mark`**. `filter_mark` / `filter_mark_mask` (pre-masked in `parseMark`), checked by `mark_ok` at program entry in `tc_process_packet`, `process_cgroup_skb` and the drops program — before `update_val`, so totals respect it. Rejected with `--xdp` (no skb) and `--kprobes`.
 - **Direction**. `statkey.dir` (`DIR_IN`=1 / `DIR_OUT`=2, 0 = unset) sits in the former tail padding, so the key is still 72 bytes. Every `update_val` caller must set it: `process_eth` / `process_cgroup_skb` take it as a parameter, and each kprobe sets it just before `update_val`. It is part of the `pkt_count` key but **not** of `flowkey`, so L7 caching is unaffected.
 - **LRU-loss warning**. `readFlows` (CLI) and the TUI updater read `total_count` *before* `pkt_count`, then compare with `unattributedShare` on the *unfiltered* rows. Reading in that order means traffic arriving during the read can only make the flow sum larger, so it can never produce a false loss warning. Keep both the order and the pre-filter input.
 - **`--interval` deltas**. Counters are never reset in the kernel; `flowDeltas` subtracts the previous snapshot keyed by `flowID` (includes `Dir`; excludes `AppProto`, which can appear mid-flow). A counter that went *down* means evict-and-recreate and is taken whole.
 - **Exit codes**. `main` is a one-line wrapper around `run() int`, so that `os.Exit` is called in exactly one place *after* `run`'s defers have detached links and closed objects — exiting from inside `run` would leave an XDP program bound to the interface. `0` = normal, `2` (`exitThresholdExceeded`) = `--exit-over` tripped, `1` = the counters could not be read. The `1`/`2` split matters: a monitoring script must not confuse an attach failure with a traffic spike. Note the load-time `log.Fatalf` calls in `run` still exit directly, but they all fire before any link is attached.
-- **Mode precedence**. When multiple capture-mode flags are passed, `main.go`'s switch picks the first match in order `--cgroup > --kprobes > --xdp > TC (default)` and logs a warning; it does not error.
+- **Mode precedence**. When multiple capture-mode flags are passed, `main.go`'s switch picks the first match in order `--drops > --cgroup > --kprobes > --xdp > TC (default)` and logs a warning; it does not error.
 
 ## Capture Modes
 
-Four mutually-exclusive modes selected at runtime:
+Five mutually-exclusive modes selected at runtime:
 
 | Flag | Mode | Kernel req |
 |------|------|-----------|
@@ -95,6 +99,7 @@ Four mutually-exclusive modes selected at runtime:
 | `--xdp` | XDP (ingress only, no egress stats) | ≥5.9 |
 | `--kprobes` | KProbes + PID/CGroup tracking | ≥4.10 + BTF |
 | `--cgroup <path>` | CGroup SKB + PID tracking | ≥4.10 + BTF |
+| `--drops` | `skb:kfree_skb` drops per flow + reason | reasons ≥5.17 |
 
 Notable runtime knobs: `--iface a,b` (multiple TC/XDP interfaces), `--xdp_mode {auto,generic,native,offload}`, `--max-entries N` (overrides BPF map size), `--no-arp` (skips ARP dispatch in TC/XDP), `--aggregate` / `-a` and `--aggregate-by KEY` (totals instead of per-flow rows), `--exit-over BITRATE` / `--exit-over-pps RATE` (threshold check via exit status), `--host/--port/--proto` (userland filters), `--top N`, `--interval D` (periodic delta reports), `--tui` / `-g` (interactive), `--json`, `--timeout`, `--refresh`.
 

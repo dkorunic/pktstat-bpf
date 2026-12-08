@@ -25,6 +25,10 @@ struct {
 
 static inline __attribute__((always_inline)) void
 process_cgroup_skb(struct __sk_buff *skb, __u8 dir) {
+  if (!mark_ok(skb->mark)) {
+    return;
+  }
+
   pkt_ctx pc = {.skb = skb, .data = (void *)(long)skb->data};
   void *data_end = (void *)(long)skb->data_end;
   __u64 pkt_len = skb->len;
@@ -41,6 +45,7 @@ process_cgroup_skb(struct __sk_buff *skb, __u8 dir) {
     sockinfo *ski = bpf_map_lookup_elem(&sock_info, &cookie);
     if (likely(ski)) {
       key.pid = ski->pid;
+      key.netns = ski->netns;
       __builtin_memcpy(key.comm, ski->comm, sizeof(key.comm));
     }
   }
@@ -66,6 +71,10 @@ int cgroup_sock_create(struct bpf_sock *sk) {
   };
 
   bpf_get_current_comm(ski.comm, sizeof(ski.comm));
+  // A userspace socket is created in its creator's namespace (this hook
+  // does not run for kernel sockets, which may name another one).
+  struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+  ski.netns = BPF_CORE_READ(task, nsproxy, net_ns, ns.inum);
 
   bpf_map_update_elem(&sock_info, &cookie, &ski, BPF_ANY);
 

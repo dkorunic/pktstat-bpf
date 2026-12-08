@@ -1,0 +1,133 @@
+// @license
+// Copyright (C) 2026  Dinko Korunic
+//
+// SPDX-License-Identifier: MIT
+
+//go:build ignore
+
+#include "vmlinux.h"
+
+#include <bpf/bpf_core_read.h>
+#include <bpf/bpf_endian.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+
+#include "counter_common.h"
+
+// drop_parse fills key from a kernel skb about to be dropped: addresses,
+// protocol, and TCP/UDP ports or ICMP type/code. Anything it cannot place
+// (no L3 header yet, non-IP, truncated linear data) is still counted, under
+// the fields it did fill — a drop is never skipped for being unparseable.
+// IPv6 extension headers are not walked: such drops show the extension
+// header as the protocol.
+static __attribute__((noinline)) void drop_parse(struct sk_buff *skb,
+                                                 statkey *key) {
+  unsigned char *head = (unsigned char *)BPF_CORE_READ(skb, head);
+  __u16 nh = BPF_CORE_READ(skb, network_header);
+  __u32 tail = (__u32)BPF_CORE_READ(skb, tail);
+  __u16 proto = bpf_ntohs(BPF_CORE_READ(skb, protocol));
+  __u32 l4;
+  __u8 ip_proto;
+
+  if (nh == (__u16)~0U) {
+    return; // dropped before the network header was set
+  }
+
+  switch (proto) {
+  case ETH_P_IP: {
+    struct iphdr ih;
+    if ((__u32)nh + sizeof(ih) > tail ||
+        bpf_probe_read_kernel(&ih, sizeof(ih), head + nh) != 0) {
+      return;
+    }
+    // ihl from the raw first byte: no bitfield access on a stack copy.
+    __u8 ihl = *(__u8 *)&ih & 0x0f;
+    if (ihl < 5) {
+      return;
+    }
+    MAP_V4_IN_V6(key->srcip, ih.saddr);
+    MAP_V4_IN_V6(key->dstip, ih.daddr);
+    ip_proto = ih.protocol;
+    key->proto = ip_proto;
+    if (bpf_ntohs(ih.frag_off) & IP4_FRAG_OFFSET_MASK) {
+      return; // non-first fragment: no L4 header
+    }
+    l4 = (__u32)nh + (__u32)ihl * 4;
+    break;
+  }
+  case ETH_P_IPV6: {
+    struct ipv6hdr ih;
+    if ((__u32)nh + sizeof(ih) > tail ||
+        bpf_probe_read_kernel(&ih, sizeof(ih), head + nh) != 0) {
+      return;
+    }
+    key->srcip = ih.saddr;
+    key->dstip = ih.daddr;
+    ip_proto = ih.nexthdr;
+    key->proto = ip_proto;
+    l4 = (__u32)nh + sizeof(ih);
+    break;
+  }
+  case ETH_P_ARP:
+    key->proto = PROTO_ARP_FAKE;
+    return;
+  default:
+    return;
+  }
+
+  __u8 b[4];
+  if (l4 + sizeof(b) > tail || bpf_probe_read_kernel(b, sizeof(b), head + l4)) {
+    return;
+  }
+
+  switch (ip_proto) {
+  case IPPROTO_TCP:
+  case IPPROTO_UDP:
+    key->src_port = ((__u16)b[0] << 8) | b[1];
+    key->dst_port = ((__u16)b[2] << 8) | b[3];
+    break;
+  case IPPROTO_ICMP:
+  case IPPROTO_ICMPV6:
+    key->src_port = b[0]; // type
+    key->dst_port = b[1]; // code
+    break;
+  }
+}
+
+// Counts every dropped packet per flow and drop reason. kfree_skb (unlike
+// consume_skb) is the kernel's "this packet was dropped" path; the reason
+// argument exists since 5.17 and reads as 0 before that.
+SEC("tracepoint/skb/kfree_skb")
+int kfree_skb(struct trace_event_raw_kfree_skb *ctx) {
+  struct sk_buff *skb = (struct sk_buff *)BPF_CORE_READ(ctx, skbaddr);
+  if (!skb) {
+    return 0;
+  }
+
+  __u32 reason = 0;
+  if (bpf_core_field_exists(ctx->reason)) {
+    reason = (__u32)BPF_CORE_READ(ctx, reason);
+    // Newer kernels route some normal frees through here as SKB_CONSUMED.
+    if (bpf_core_enum_value_exists(enum skb_drop_reason, SKB_CONSUMED) &&
+        reason == bpf_core_enum_value(enum skb_drop_reason, SKB_CONSUMED)) {
+      return 0;
+    }
+  }
+
+  if (!mark_ok(BPF_CORE_READ(skb, mark))) {
+    return 0;
+  }
+
+  statkey key;
+  __builtin_memset(&key, 0, sizeof(key));
+
+  drop_parse(skb, &key);
+  key.pid = (pid_t)reason; // see statkey: pid carries the reason here
+  key.netns = skb_netns(skb);
+
+  update_val(&key, BPF_CORE_READ(skb, len));
+
+  return 0;
+}
+
+char __license[] SEC("license") = "Dual MIT/GPL";

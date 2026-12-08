@@ -190,6 +190,11 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 			sb.WriteString(v.Dir)
 		}
 
+		if v.Reason != "" {
+			sb.WriteString(", reason: ")
+			sb.WriteString(v.Reason)
+		}
+
 		switch v.Proto {
 		case protoICMPv4, protoICMPv6:
 			sb.WriteString(", src: ")
@@ -272,6 +277,12 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 				sb.WriteString(", cgroup: ")
 				sb.WriteString(v.CGroup)
 			}
+		}
+
+		// Our own namespace is the common case; only others are worth a field.
+		if v.Netns != 0 && v.Netns != selfNetns {
+			sb.WriteString(", netns: ")
+			sb.WriteString(netnsLabel(v))
 		}
 
 		sb.WriteByte('\n')
@@ -521,6 +532,8 @@ var aggKeyFuncs = map[string]func(statEntry) string{
 	"pair":      func(e statEntry) string { return e.SrcIP.String() + " -> " + e.DstIP.String() },
 	"dir":       func(e statEntry) string { return e.Dir },
 	"pod":       func(e statEntry) string { return podFromCgroup(e.CGroup) },
+	netnsKey:    netnsLabel,
+	"reason":    func(e statEntry) string { return e.Reason },
 	"container": func(e statEntry) string { return containerFromCgroup(e.CGroup) },
 }
 
@@ -739,6 +752,7 @@ type flowFilterSpec struct {
 	ports    map[uint16]struct{}
 	protos   map[string]uint8 // canonical protoNames entry → IP protocol number
 	prefixes []netip.Prefix
+	netns    []uint32 // namespace inodes (--netns)
 }
 
 // buildFlowFilter compiles the --host, --port and --proto flags into one
@@ -746,7 +760,7 @@ type flowFilterSpec struct {
 // does; flags combine with AND. Returns nil when no filter is set, so callers
 // can skip the per-row call entirely.
 func buildFlowFilter(hosts, ports, protos string) (func(statEntry) bool, error) {
-	f, err := parseFlowFilter(hosts, ports, protos)
+	f, err := parseFlowFilter(hosts, ports, protos, nil)
 	if f == nil || err != nil {
 		return nil, err
 	}
@@ -755,8 +769,8 @@ func buildFlowFilter(hosts, ports, protos string) (func(statEntry) bool, error) 
 }
 
 // parseFlowFilter parses the filter flags; nil (and no error) means no filter.
-func parseFlowFilter(hosts, ports, protos string) (*flowFilterSpec, error) {
-	f := &flowFilterSpec{}
+func parseFlowFilter(hosts, ports, protos string, netns []uint32) (*flowFilterSpec, error) {
+	f := &flowFilterSpec{netns: netns}
 
 	for h := range strings.SplitSeq(hosts, ",") {
 		if h = strings.TrimSpace(h); h == "" {
@@ -809,7 +823,7 @@ func parseFlowFilter(hosts, ports, protos string) (*flowFilterSpec, error) {
 		f.protos[name] = num
 	}
 
-	if f.prefixes == nil && f.ports == nil && f.protos == nil {
+	if f.prefixes == nil && f.ports == nil && f.protos == nil && f.netns == nil {
 		return nil, nil //nolint:nilnil // nil spec means "no filter"
 	}
 
@@ -840,6 +854,10 @@ func (f *flowFilterSpec) match(e statEntry) bool {
 		if _, ok := f.protos[e.Proto]; !ok {
 			return false
 		}
+	}
+
+	if f.netns != nil && !slices.Contains(f.netns, e.Netns) {
+		return false
 	}
 
 	if f.ports != nil {
@@ -896,6 +914,14 @@ func (f *flowFilterSpec) bpfPorts() [filterPortWords]uint64 {
 	for p := range f.ports {
 		out[p/bitmapWordBits] |= 1 << (p % bitmapWordBits)
 	}
+
+	return out
+}
+
+func (f *flowFilterSpec) bpfNetns() [filterMaxNetns]uint32 {
+	var out [filterMaxNetns]uint32
+
+	copy(out[:], f.netns)
 
 	return out
 }
@@ -960,7 +986,9 @@ type flowID struct {
 	Proto    string
 	Dir      string
 	Comm     string
+	Reason   string
 	CGroupID uint64
+	Netns    uint32
 	Pid      int32
 	SrcPort  uint16
 	DstPort  uint16
@@ -992,6 +1020,7 @@ func flowDeltas(rows []statEntry, prev *map[flowID]flowCounters, dur float64, pa
 		id := flowID{
 			SrcIP: e.SrcIP, DstIP: e.DstIP, Proto: e.Proto, Dir: e.Dir, Comm: e.Comm,
 			CGroupID: e.cgroupID, Pid: e.Pid, SrcPort: e.SrcPort, DstPort: e.DstPort,
+			Reason: e.Reason, Netns: e.Netns,
 		}
 		cur := flowCounters{bytes: e.Bytes, packets: e.Packets}
 		next[id] = cur

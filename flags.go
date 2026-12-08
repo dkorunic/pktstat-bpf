@@ -28,8 +28,9 @@ const (
 
 var (
 	ifname, xdpMode, useCGroup, aggregateBy, exitOver, exitOverPPS             *string
-	filterHost, filterPort, filterProto                                        *string
+	filterHost, filterPort, filterProto, filterNetns, filterMark               *string
 	jsonOutput, version, help, useXDP, useKProbes, enableTUI, noARP, aggregate *bool
+	useDrops                                                                   *bool
 	timeout, refresh, interval                                                 *time.Duration
 	maxEntries, topN                                                           *uint
 	xdpAttachFlags                                                             link.XDPAttachFlags
@@ -37,6 +38,11 @@ var (
 	flowFilter                                                                 func(statEntry) bool
 	flowFilterCfg                                                              *flowFilterSpec
 	exitOverBps, exitOverPPSVal                                                float64
+	markValue, markMask                                                        uint32
+
+	// dropsView is *useDrops, as a plain bool so that row decoding and
+	// rendering work without parsed flags (tests).
+	dropsView bool
 )
 
 // envVarPrefix namespaces flag environment variables: --max-entries is read
@@ -60,6 +66,7 @@ func parseFlags() {
 	useXDP = fs.Bool('x', "xdp", "if true, use XDP instead of TC (this disables egress statistics)")
 	useKProbes = fs.Bool('k', "kprobes", "if true, use KProbes for per-process TCP/UDP/ICMP statistics")
 	enableTUI = fs.Bool('g', "tui", "if true, enable TUI")
+	useDrops = fs.BoolLong("drops", "count dropped packets per flow and kernel drop reason instead of traffic")
 
 	version = fs.BoolLong("version", "display program version")
 
@@ -87,6 +94,10 @@ func parseFlags() {
 	filterHost = fs.StringLong("host", "", "only show flows whose source or destination is in these comma-separated IPs/CIDRs")
 	filterPort = fs.StringLong("port", "", "only show TCP/UDP flows whose source or destination port is in this comma-separated list")
 	filterProto = fs.StringLong("proto", "", "only show flows of these comma-separated protocols, e.g. tcp,udp,icmpv4")
+	filterNetns = fs.StringLong("netns", "",
+		"only count these comma-separated network namespaces: /run/netns names, inode numbers or "+
+			"/proc/PID/ns/net paths (--kprobes, --cgroup, --drops)")
+	filterMark = fs.StringLong("mark", "", "only count packets whose skb mark matches MARK[/MASK] (TC, --cgroup, --drops)")
 
 	var err error
 
@@ -135,7 +146,25 @@ func parseFlags() {
 		fatalFlagf("invalid XDP mode: %v, pick from: auto, generic, native or offload", *xdpMode)
 	}
 
-	flowFilterCfg, err = parseFlowFilter(*filterHost, *filterPort, *filterProto)
+	dropsView = *useDrops
+
+	validateModeFlags()
+
+	netns, err := parseNetnsList(*filterNetns)
+	if err != nil {
+		fatalFlagf("invalid --netns: %v", err)
+	}
+
+	if *filterMark != "" {
+		markValue, markMask, err = parseMark(*filterMark)
+		if err != nil {
+			fatalFlagf("invalid --mark %q: %v", *filterMark, err)
+		}
+	}
+
+	selfNetns, _ = nsInode("/proc/self/ns/net")
+
+	flowFilterCfg, err = parseFlowFilter(*filterHost, *filterPort, *filterProto, netns)
 	if err != nil {
 		fatalFlagf("invalid filter: %v", err)
 	}
@@ -191,4 +220,33 @@ func parseFlags() {
 		*exitOverPPS = ""
 		*interval = 0
 	}
+}
+
+// validateModeFlags rejects filters the selected capture mode cannot apply
+// (mode precedence as in run: --drops > --cgroup > --kprobes > --xdp > TC).
+// TC and XDP see one interface, so no namespace is recorded there; XDP runs
+// before an skb (and its mark) exists, and the KProbes hooks mostly see
+// sockets, not packets.
+func validateModeFlags() {
+	switch {
+	case *useDrops, *useCGroup != "":
+	case *useKProbes:
+		if *filterMark != "" {
+			fatalFlagf("--mark is not supported with --kprobes")
+		}
+	default:
+		if *filterNetns != "" {
+			fatalFlagf("--netns needs --kprobes, --cgroup or --drops")
+		}
+
+		if *useXDP && *filterMark != "" {
+			fatalFlagf("--mark is not supported with --xdp")
+		}
+	}
+}
+
+// processInfoMode reports whether rows carry pid/comm/cgroup: KProbes and
+// cgroup capture, unless --drops took precedence over them.
+func processInfoMode() bool {
+	return !dropsView && (*useKProbes || *useCGroup != "")
 }

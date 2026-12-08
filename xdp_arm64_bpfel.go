@@ -64,7 +64,8 @@ type xdpStatkey struct {
 	DstPort  uint16
 	Proto    uint8
 	Dir      uint8
-	_        [6]byte
+	_        [2]byte
+	Netns    uint32
 }
 
 type xdpStatvalue struct {
@@ -84,6 +85,10 @@ const (
 	xdpVarAggregateOnly    = "aggregate_only"
 	xdpVarArpEnabled       = "arp_enabled"
 	xdpVarFilterEnabled    = "filter_enabled"
+	xdpVarFilterMark       = "filter_mark"
+	xdpVarFilterMarkMask   = "filter_mark_mask"
+	xdpVarFilterNetns      = "filter_netns"
+	xdpVarFilterNetnsCnt   = "filter_netns_cnt"
 	xdpVarFilterNets       = "filter_nets"
 	xdpVarFilterNetsCnt    = "filter_nets_cnt"
 	xdpVarFilterPorts      = "filter_ports"
@@ -153,6 +158,10 @@ type xdpVariableSpecs struct {
 	AggregateOnly  *ebpf.VariableSpec `ebpf:"aggregate_only"`
 	ArpEnabled     *ebpf.VariableSpec `ebpf:"arp_enabled"`
 	FilterEnabled  *ebpf.VariableSpec `ebpf:"filter_enabled"`
+	FilterMark     *ebpf.VariableSpec `ebpf:"filter_mark"`
+	FilterMarkMask *ebpf.VariableSpec `ebpf:"filter_mark_mask"`
+	FilterNetns    *ebpf.VariableSpec `ebpf:"filter_netns"`
+	FilterNetnsCnt *ebpf.VariableSpec `ebpf:"filter_netns_cnt"`
 	FilterNets     *ebpf.VariableSpec `ebpf:"filter_nets"`
 	FilterNetsCnt  *ebpf.VariableSpec `ebpf:"filter_nets_cnt"`
 	FilterPorts    *ebpf.VariableSpec `ebpf:"filter_ports"`
@@ -201,6 +210,10 @@ type xdpVariables struct {
 	AggregateOnly  *ebpf.Variable `ebpf:"aggregate_only"`
 	ArpEnabled     *ebpf.Variable `ebpf:"arp_enabled"`
 	FilterEnabled  *ebpf.Variable `ebpf:"filter_enabled"`
+	FilterMark     *ebpf.Variable `ebpf:"filter_mark"`
+	FilterMarkMask *ebpf.Variable `ebpf:"filter_mark_mask"`
+	FilterNetns    *ebpf.Variable `ebpf:"filter_netns"`
+	FilterNetnsCnt *ebpf.Variable `ebpf:"filter_netns_cnt"`
 	FilterNets     *ebpf.Variable `ebpf:"filter_nets"`
 	FilterNetsCnt  *ebpf.Variable `ebpf:"filter_nets_cnt"`
 	FilterPorts    *ebpf.Variable `ebpf:"filter_ports"`

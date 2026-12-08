@@ -42,9 +42,10 @@ type cgroupSkbFlowkey struct {
 }
 
 type cgroupSkbSockinfo struct {
-	_    structs.HostLayout
-	Comm [16]uint8
-	Pid  int32
+	_     structs.HostLayout
+	Comm  [16]uint8
+	Pid   int32
+	Netns uint32
 }
 
 type cgroupSkbStatkey struct {
@@ -70,7 +71,8 @@ type cgroupSkbStatkey struct {
 	DstPort  uint16
 	Proto    uint8
 	Dir      uint8
-	_        [6]byte
+	_        [2]byte
+	Netns    uint32
 }
 
 type cgroupSkbStatvalue struct {
@@ -95,6 +97,10 @@ const (
 	cgroupSkbVarArpEnabled         = "arp_enabled"
 	cgroupSkbVarCgrpfsMagic        = "cgrpfs_magic"
 	cgroupSkbVarFilterEnabled      = "filter_enabled"
+	cgroupSkbVarFilterMark         = "filter_mark"
+	cgroupSkbVarFilterMarkMask     = "filter_mark_mask"
+	cgroupSkbVarFilterNetns        = "filter_netns"
+	cgroupSkbVarFilterNetnsCnt     = "filter_netns_cnt"
 	cgroupSkbVarFilterNets         = "filter_nets"
 	cgroupSkbVarFilterNetsCnt      = "filter_nets_cnt"
 	cgroupSkbVarFilterPorts        = "filter_ports"
@@ -169,6 +175,10 @@ type cgroupSkbVariableSpecs struct {
 	ArpEnabled     *ebpf.VariableSpec `ebpf:"arp_enabled"`
 	CgrpfsMagic    *ebpf.VariableSpec `ebpf:"cgrpfs_magic"`
 	FilterEnabled  *ebpf.VariableSpec `ebpf:"filter_enabled"`
+	FilterMark     *ebpf.VariableSpec `ebpf:"filter_mark"`
+	FilterMarkMask *ebpf.VariableSpec `ebpf:"filter_mark_mask"`
+	FilterNetns    *ebpf.VariableSpec `ebpf:"filter_netns"`
+	FilterNetnsCnt *ebpf.VariableSpec `ebpf:"filter_netns_cnt"`
 	FilterNets     *ebpf.VariableSpec `ebpf:"filter_nets"`
 	FilterNetsCnt  *ebpf.VariableSpec `ebpf:"filter_nets_cnt"`
 	FilterPorts    *ebpf.VariableSpec `ebpf:"filter_ports"`
@@ -220,6 +230,10 @@ type cgroupSkbVariables struct {
 	ArpEnabled     *ebpf.Variable `ebpf:"arp_enabled"`
 	CgrpfsMagic    *ebpf.Variable `ebpf:"cgrpfs_magic"`
 	FilterEnabled  *ebpf.Variable `ebpf:"filter_enabled"`
+	FilterMark     *ebpf.Variable `ebpf:"filter_mark"`
+	FilterMarkMask *ebpf.Variable `ebpf:"filter_mark_mask"`
+	FilterNetns    *ebpf.Variable `ebpf:"filter_netns"`
+	FilterNetnsCnt *ebpf.Variable `ebpf:"filter_netns_cnt"`
 	FilterNets     *ebpf.Variable `ebpf:"filter_nets"`
 	FilterNetsCnt  *ebpf.Variable `ebpf:"filter_nets_cnt"`
 	FilterPorts    *ebpf.Variable `ebpf:"filter_ports"`

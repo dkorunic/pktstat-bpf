@@ -67,6 +67,7 @@
 #define FILTER_MAX_NETS 16
 #define FILTER_PORT_WORDS 1024 // 65536-bit port bitmap
 #define FILTER_PROTO_WORDS 4   // 256-bit IP protocol bitmap
+#define FILTER_MAX_NETNS 8
 
 // GRE flag bits (RFC 2784/2890). Stored in dst_port by parse_gre.
 #define GRE_FLAG_CHECKSUM 0x8000

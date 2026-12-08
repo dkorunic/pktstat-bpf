@@ -19,12 +19,17 @@ type statEntry struct {
 	CGroup   string     `json:"cgroup,omitempty"`
 	AppProto string     `json:"appProto,omitempty"`
 	Dir      string     `json:"dir,omitempty"`
-	Bytes    uint64     `json:"bytes"`
-	Packets  uint64     `json:"packets"`
-	Bitrate  float64    `json:"bitrate"`
-	Pid      int32      `json:"pid,omitempty"`
-	SrcPort  uint16     `json:"srcPort"`
-	DstPort  uint16     `json:"dstPort"`
+	Reason   string     `json:"dropReason,omitempty"` // --drops only
+
+	// NetnsName is the /run/netns name of Netns, when it has one.
+	NetnsName string  `json:"netnsName,omitempty"`
+	Bytes     uint64  `json:"bytes"`
+	Packets   uint64  `json:"packets"`
+	Bitrate   float64 `json:"bitrate"`
+	Pid       int32   `json:"pid,omitempty"`
+	Netns     uint32  `json:"netns,omitempty"` // namespace inode; 0 in TC/XDP
+	SrcPort   uint16  `json:"srcPort"`
+	DstPort   uint16  `json:"dstPort"`
 
 	// cgroupID is the raw id behind CGroup. Flow identity across snapshots
 	// (flowDeltas) keys on it rather than on CGroup, whose text can change

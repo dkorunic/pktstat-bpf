@@ -87,6 +87,8 @@ func drawTUI(pktCount, l7, totalCount *ebpf.Map, startTime time.Time) {
 	var modeText string
 
 	switch {
+	case *useDrops:
+		modeText = "Drops mode: packets the kernel dropped, per flow and drop reason"
 	case *useCGroup != "":
 		modeText = "CGroup eBPF mode w/ partial PID and comm tracking"
 	case *useKProbes:
@@ -267,15 +269,21 @@ func updateStatsTable(app *tview.Application, table *tview.Table, st *tuiState, 
 		"pid",
 		"comm",
 		"cgroup",
+		netnsKey,
 	}
 
-	// Drop pid/comm/cgroup columns when not in --kprobes / --cgroup mode.
-	if !*useKProbes && *useCGroup == "" {
+	// Drop pid/comm/cgroup/netns columns when not in --kprobes / --cgroup mode.
+	if !processInfoMode() {
 		headers = headers[:10]
 	}
 
+	// Drops have no L7 or direction; those columns show reason and netns.
+	if dropsView {
+		headers[4], headers[5] = "reason", netnsKey
+	}
+
 	// Hoisted: flags are immutable after startup.
-	showProcInfo := *useKProbes || *useCGroup != ""
+	showProcInfo := processInfoMode()
 	aggKeys := aggregateKeys()
 
 	// 2-slot rotation; slotMu[i] is held from processMap-write until draw-done.
@@ -465,6 +473,11 @@ func fillFlowRow(row []*tview.TableCell, v statEntry, showProcInfo bool, addrBuf
 	row[4].Text = v.AppProto
 	row[5].Text = v.Dir
 
+	if dropsView {
+		row[4].Text = v.Reason
+		row[5].Text = netnsLabel(v)
+	}
+
 	switch v.Proto {
 	case protoICMPv4, protoICMPv6:
 		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
@@ -532,6 +545,7 @@ func fillFlowRow(row []*tview.TableCell, v statEntry, showProcInfo bool, addrBuf
 		row[10].Text = pidStr
 		row[11].Text = v.Comm
 		row[12].Text = v.CGroup
+		row[13].Text = netnsLabel(v)
 	}
 
 	return addrBuf

@@ -19,3 +19,5 @@ package main
 
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target amd64 cgroup ./bpf/cgroup.bpf.c -- -I./contrib/amd64
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target arm64 cgroup ./bpf/cgroup.bpf.c -- -I./contrib/arm64
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target amd64 drop ./bpf/drop.bpf.c -- -I./contrib/amd64
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target arm64 drop ./bpf/drop.bpf.c -- -I./contrib/arm64

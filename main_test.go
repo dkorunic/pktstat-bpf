@@ -429,7 +429,7 @@ func withFilter(t *testing.T, hosts, ports, protos string) {
 
 	t.Cleanup(func() { flowFilterCfg = saved })
 
-	f, err := parseFlowFilter(hosts, ports, protos)
+	f, err := parseFlowFilter(hosts, ports, protos, nil)
 	if err != nil {
 		t.Fatalf("parseFlowFilter: %v", err)
 	}
@@ -449,9 +449,10 @@ func TestFilterVariableSizesMatchBPF(t *testing.T) {
 		"filter_nets":   binary.Size(f.bpfNets()),
 		"filter_ports":  binary.Size(f.bpfPorts()),
 		"filter_protos": binary.Size(f.bpfProtos()),
+		"filter_netns":  binary.Size(f.bpfNetns()),
 	}
 
-	for i, load := range []func() (*ebpf.CollectionSpec, error){loadTc, loadXdp, loadKprobe, loadCgroupSkb} {
+	for i, load := range []func() (*ebpf.CollectionSpec, error){loadTc, loadXdp, loadKprobe, loadCgroupSkb, loadDrop} {
 		spec, err := load()
 		if err != nil {
 			t.Fatalf("spec %d: %v", i, err)

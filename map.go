@@ -47,6 +47,9 @@ var (
 	batchPool   sync.Pool
 	l7BatchPool sync.Pool
 
+	// netnsNames names namespaces for addStats; refreshed per listMap call.
+	netnsNames map[uint32]string
+
 	// flowAppProtoReuse is reused across readFlowAppProto calls; processMap serializes access.
 	flowAppProtoReuse map[tcFlowkey]uint8
 
@@ -206,6 +209,7 @@ func listMap(m *ebpf.Map, l7 *ebpf.Map, start time.Time, buf []statEntry) ([]sta
 	})
 
 	appProtoByFlow := readFlowAppProto(l7)
+	netnsNames = readNetnsNames()
 
 	if haveBatchMapSupport {
 		return listMapBatch(m, appProtoByFlow, start, buf)
@@ -330,21 +334,30 @@ func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow 
 		proto = appProtoByFlow[rev]
 	}
 
+	// --drops: the pid slot carries the drop reason (see bpf/drop.bpf.c).
+	pid, reason := key.Pid, ""
+	if dropsView {
+		pid, reason = 0, dropReasonName(uint32(key.Pid)) //nolint:gosec // reason bits, not a pid
+	}
+
 	stats = append(stats, statEntry{
-		SrcIP:    bytesToAddr(key.Srcip.In6U.U6Addr8),
-		DstIP:    bytesToAddr(key.Dstip.In6U.U6Addr8),
-		Proto:    protoToString(key.Proto),
-		AppProto: appProtoToString(proto),
-		Dir:      dirToString(key.Dir),
-		SrcPort:  key.SrcPort,
-		DstPort:  key.DstPort,
-		Bytes:    val.Bytes,
-		Packets:  val.Packets,
-		Bitrate:  8 * float64(val.Bytes) / dur,
-		Pid:      key.Pid,
-		Comm:     internComm(key.Comm),
-		CGroup:   cGroupToPath(key.Cgroupid),
-		cgroupID: key.Cgroupid,
+		SrcIP:     bytesToAddr(key.Srcip.In6U.U6Addr8),
+		DstIP:     bytesToAddr(key.Dstip.In6U.U6Addr8),
+		Proto:     protoToString(key.Proto),
+		AppProto:  appProtoToString(proto),
+		Dir:       dirToString(key.Dir),
+		Reason:    reason,
+		Netns:     key.Netns,
+		NetnsName: netnsNames[key.Netns],
+		SrcPort:   key.SrcPort,
+		DstPort:   key.DstPort,
+		Bytes:     val.Bytes,
+		Packets:   val.Packets,
+		Bitrate:   8 * float64(val.Bytes) / dur,
+		Pid:       pid,
+		Comm:      internComm(key.Comm),
+		CGroup:    cGroupToPath(key.Cgroupid),
+		cgroupID:  key.Cgroupid,
 	})
 
 	return stats

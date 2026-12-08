@@ -157,6 +157,8 @@ The following table maps capture modes to their requirements and expected perfor
 | XDP Native                                          | Yes     | **No** | **Very high**  | No                                         | v5.9            | No                |
 | XDP Offloaded                                       | Yes     | **No** | **Wire speed** | No                                         | v5.9            | **Yes**           |
 
+With SELinux enabled, kernels 5.6 through 5.13 (unless a distribution backported [the fix](https://github.com/torvalds/linux/commit/ff40e51043af63715ab413995ff46996ecf9583f)) write an audit record for every kernel-memory read an eBPF program makes. KProbes and drops modes make such reads for every packet, so on a busy host the audit backlog can grow until the OOM killer steps in ([pwru hit the same bug](https://github.com/cilium/pwru/blob/main/KNOWN_ISSUES.md)); `dmesg` then shows `audit: backlog limit exceeded`. Upgrade the kernel, or use TC, XDP or cgroup mode, which read packets directly.
+
 Lists of XDP-compatible drivers:
 
 - [xdp-project XDP driver list](https://github.com/xdp-project/xdp-project/blob/master/areas/drivers/README.org)
@@ -231,6 +233,7 @@ FLAGS
   -x, --xdp                    if true, use XDP instead of TC (this disables egress statistics)
   -k, --kprobes                if true, use KProbes for per-process TCP/UDP/ICMP statistics
   -g, --tui                    if true, enable TUI
+      --drops                  count dropped packets per flow and kernel drop reason instead of traffic
       --version                display program version
   -i, --iface STRING           interface(s) to read from, comma-separated (TC/XDP) (default: eth0)
       --xdp_mode STRING        XDP attach mode (auto, generic, native or offload; native and offload require NIC driver support) (default: auto)
@@ -241,12 +244,14 @@ FLAGS
       --top UINT               show only the top N rows (0 = all) (default: 0)
       --no-arp                 disable ARP capture in TC/XDP modes (skips parse_arp dispatch)
   -a, --aggregate              if true, output aggregate totals instead of per-flow rows
-      --aggregate-by STRING    aggregate grouped by a key (implies --aggregate); one of: cgroup, comm, container, dir, dstip, dstnet, dstport, l7, pair, pid, pod, proto, srcip, srcnet, srcport
+      --aggregate-by STRING    aggregate grouped by a key (implies --aggregate); one of: cgroup, comm, container, dir, dstip, dstnet, dstport, l7, netns, pair, pid, pod, proto, reason, srcip, srcnet, srcport
       --exit-over STRING       exit with status 2 if the aggregate bitrate exceeds this threshold, e.g. 100Mbps (implies --aggregate)
       --exit-over-pps STRING   exit with status 2 if the aggregate packet rate exceeds this threshold, e.g. 50k (implies --aggregate)
       --host STRING            only show flows whose source or destination is in these comma-separated IPs/CIDRs
       --port STRING            only show TCP/UDP flows whose source or destination port is in this comma-separated list
       --proto STRING           only show flows of these comma-separated protocols, e.g. tcp,udp,icmpv4
+      --netns STRING           only count these comma-separated network namespaces: /run/netns names, inode numbers or /proc/PID/ns/net paths (--kprobes, --cgroup, --drops)
+      --mark STRING            only count packets whose skb mark matches MARK[/MASK] (TC, --cgroup, --drops)
 ```
 
 Use `--iface` to specify the network interface to capture on. In TC and XDP modes it takes a comma-separated list (`--iface eth0,eth1`); every interface feeds the same counters, so the report covers all of them.
@@ -263,6 +268,8 @@ Every flag can also be set from an environment variable named `PKTSTAT_` plus th
 # PostgreSQL traffic to or from the 10.0.0.0/8 network only
 pktstat-bpf --host 10.0.0.0/8 --port 5432 --proto tcp
 ```
+
+`--netns` keeps only traffic in the given network namespaces: names from `ip netns` (`/run/netns`), inode numbers (`ls -iL /proc/PID/ns/net`), or paths such as `/proc/1234/ns/net`, up to 8 of them. It needs `--kprobes`, `--cgroup` or `--drops`; TC and XDP capture one interface, which lives in a single namespace anyway. `--mark MARK[/MASK]` keeps only packets whose firewall mark matches (`--mark 0x10`, `--mark 0xa00/0xf00`), in TC, cgroup and drops modes.
 
 `--host` accepts addresses and CIDR prefixes, matched against either end of the flow. `--port` only matches TCP and UDP, because ICMP, IPsec, GRE, OSPF and ARP use the port fields for other metadata. `--proto` takes the protocol names shown in the output, case-insensitive (`tcp`, `udp`, `icmpv4`, `ipv6-icmp`, `gre`, `arp`, …), and an unknown name is rejected. `--host` accepts up to 16 entries.
 
@@ -303,6 +310,17 @@ When the per-flow map is too small for the number of flows, its LRU eviction dis
 `--kprobes` switches to KProbe mode to track TCP and UDP traffic per process. Performance is lower compared to TC and XDP modes, but all per-process traffic is visible across all cgroups, containers, and Kubernetes pods. Additional details such as process command name, process ID, and control group are displayed.
 
 `--cgroup <path>` measures ingress and egress traffic for the specified control group. Process command name and process ID are displayed when available.
+
+In KProbes and cgroup modes each row also records the network namespace it belongs to, shown as `netns:` (a `/run/netns` name, `init` for PID 1's namespace, else the inode) whenever it is not pktstat-bpf's own. This matters for containers: traffic between the host and a container, or between two containers, passes through two network stacks on the same machine, so KProbes counts it twice — once as sent in one namespace and once as received in the other. Those rows now differ by `netns`, and `--netns` or `--aggregate-by netns` separates them. In cgroup mode the namespace comes from socket creation, like the process ID, so sockets created before pktstat-bpf started, and server-side sockets from `accept()`, have none.
+
+`--drops` counts packets the kernel *dropped* instead of the traffic it carried, per flow and drop reason (`NETFILTER_DROP`, `NO_SOCKET`, `TCP_CSUM`, `QDISC_DROP`, …). It attaches to the `skb:kfree_skb` tracepoint, so it sees drops anywhere in the stack, in every namespace, independent of the other capture modes. The reason names are read from the running kernel, so new ones appear without an update; kernels before 5.17 record no reason and show `unknown`. Rows carry the namespace but no process, since a packet is usually dropped in softirq context. Every output option works with it, including thresholds:
+
+```shell
+# Which flows is the firewall dropping, and why?
+pktstat-bpf --drops --aggregate-by reason
+# Exit 2 if anything in the "web" namespace drops more than 100 packets/s
+pktstat-bpf --drops --netns web --exit-over-pps 100 --timeout 10s
+```
 
 `--max-entries <n>` overrides the compile-time default `MaxEntries` for all sized BPF maps: `pkt_count` (per-flow counters), `flow_app_proto` (L7 labels), and `sock_info` (PID attribution in cgroup mode). A value of `0` keeps the default. Increase it on very busy systems where flow cardinality exceeds the default and you observe truncated output.
 

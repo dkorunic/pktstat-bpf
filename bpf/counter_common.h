@@ -20,7 +20,12 @@ typedef struct statkey_t {
   __u16 dst_port;
   __u8 proto;
   __u8 dir; // DIR_IN / DIR_OUT; occupies former tail padding, size unchanged
+  // Network namespace inode (KProbes, cgroup, drops; 0 in TC/XDP, whose
+  // interface fixes it). Also in former tail padding: the key stays 72 bytes.
+  __u32 netns;
 } statkey;
+// In the drops program `pid` carries the skb_drop_reason instead: kfree_skb
+// runs in whatever context freed the packet, so a pid would be meaningless.
 
 typedef struct statvalue_t {
   __u64 packets;
@@ -71,6 +76,17 @@ volatile const __u32 filter_nets_cnt = 0;
 volatile const filter_net filter_nets[FILTER_MAX_NETS] = {};
 volatile const __u64 filter_ports[FILTER_PORT_WORDS] = {};
 volatile const __u64 filter_protos[FILTER_PROTO_WORDS] = {};
+volatile const __u32 filter_netns_cnt = 0;
+volatile const __u32 filter_netns[FILTER_MAX_NETNS] = {};
+
+// --mark mark[/mask]: skb->mark filter for TC, cgroup and drops. Checked at
+// program entry, before anything is counted; mask 0 means off.
+volatile const __u32 filter_mark = 0;
+volatile const __u32 filter_mark_mask = 0;
+
+static inline __attribute__((always_inline)) bool mark_ok(__u32 mark) {
+  return filter_mark_mask == 0 || (mark & filter_mark_mask) == filter_mark;
+}
 
 static inline __attribute__((always_inline)) bool
 addr_in_net(const struct in6_addr *a, __u32 i) {
@@ -105,6 +121,19 @@ static __attribute__((noinline)) bool filter_match(const statkey *key) {
     __u16 sp = key->src_port, dp = key->dst_port;
     if (!(filter_ports[sp >> 6] & (1ULL << (sp & 63))) &&
         !(filter_ports[dp >> 6] & (1ULL << (dp & 63)))) {
+      return false;
+    }
+  }
+
+  if (filter_netns_cnt) {
+    bool hit = false;
+#pragma unroll
+    for (__u32 i = 0; i < FILTER_MAX_NETNS; i++) {
+      if (i < filter_netns_cnt && key->netns == filter_netns[i]) {
+        hit = true;
+      }
+    }
+    if (!hit) {
       return false;
     }
   }
@@ -146,12 +175,36 @@ struct {
 typedef struct sockinfo_t {
   __u8 comm[TASK_COMM_LEN];
   pid_t pid;
+  __u32 netns;
 } sockinfo;
 
 // Patched at load time; verifier folds the v1/v2 branch.
 #ifdef PKTSTAT_NEEDS_CGROUP_HELPERS
 volatile const __u64 cgrpfs_magic = 0;
 #endif
+
+// Network namespace inode numbers, as `ls -i /proc/<pid>/ns/net` shows them.
+static inline __attribute__((always_inline)) __u32 net_inum(struct net *net) {
+  return BPF_CORE_READ(net, ns.inum);
+}
+
+static inline __attribute__((always_inline)) __u32 sk_netns(struct sock *sk) {
+  return BPF_CORE_READ(sk, __sk_common.skc_net.net, ns.inum);
+}
+
+// The device's namespace, else the socket's: skb->dev is still unset on the
+// early send path (ip_local_out), where the owning socket decides.
+static inline __attribute__((always_inline)) __u32
+skb_netns(struct sk_buff *skb) {
+  __u32 ns = BPF_CORE_READ(skb, dev, nd_net.net, ns.inum);
+  if (ns == 0) {
+    struct sock *sk = BPF_CORE_READ(skb, sk);
+    if (sk) {
+      ns = sk_netns(sk);
+    }
+  }
+  return ns;
+}
 
 // V4MAPPED prefix: ::ffff:a.b.c.d
 static const __u8 ip4in6[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
@@ -600,6 +653,7 @@ sniff_tcp_skb(struct sk_buff *skb, __u16 eth_proto) {
   if (payload_off == 0) {
     return;
   }
+  key.netns = skb_netns(skb); // for a --netns filter in l7_flowkey
 
   detect_and_cache_l7_skb(skb, payload_off, &key);
 }
@@ -932,6 +986,10 @@ process_eth(const pkt_ctx *pc, void *data_end, __u64 pkt_len, __u8 dir) {
 
 static inline __attribute__((always_inline)) void
 tc_process_packet(struct __sk_buff *skb, __u8 dir) {
+  if (!mark_ok(skb->mark)) {
+    return;
+  }
+
   pkt_ctx pc = {.skb = skb, .data = (void *)(long)skb->data};
   void *data_end = (void *)(long)skb->data_end;
 

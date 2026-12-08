@@ -332,3 +332,14 @@ func startCGroupTrace(objs cgroupObjects, links []link.Link) []link.Link {
 
 	return links
 }
+
+// startDrops attaches the kfree_skb tracepoint, which fires for every packet
+// the kernel drops (consume_skb, the normal free, has its own tracepoint).
+func startDrops(objs dropObjects, links []link.Link) []link.Link {
+	l, err := link.Tracepoint("skb", "kfree_skb", objs.KfreeSkb, nil)
+	if err != nil {
+		log.Fatalf("Error attaching skb:kfree_skb tracepoint: %v", err)
+	}
+
+	return append(links, l)
+}

@@ -84,6 +84,27 @@ func run() int {
 	)
 
 	switch {
+	case *useDrops:
+		dropSpec := loadAndPatchSpec("drop", loadDrop, 0)
+
+		// Declared by the shared header but never written by this program.
+		if m, ok := dropSpec.Maps["flow_app_proto"]; ok && m != nil {
+			m.MaxEntries = 1
+		}
+
+		var objsDrop dropObjects
+		if err := dropSpec.LoadAndAssign(&objsDrop, nil); err != nil {
+			log.Fatalf("Error loading drop eBPF objects: %v", err) //nolint:gocritic
+		}
+
+		defer func() { _ = objsDrop.Close() }()
+
+		pktCount = objsDrop.PktCount
+		totalCount = objsDrop.TotalCount
+
+		dropReasonNames = loadDropReasons()
+		links = startDrops(objsDrop, links)
+
 	case *useCGroup != "":
 		// On failure we proceed with 0; BPF falls back to v1 task-walk.
 		cgroupFsMagic, err := getCgroupFsMagic()
@@ -95,7 +116,7 @@ func run() int {
 
 		var objsCgroupSkb cgroupSkbObjects
 		if err := cgroupSkbSpec.LoadAndAssign(&objsCgroupSkb, nil); err != nil {
-			log.Fatalf("Error loading CGroupSKB eBPF objects: %v", err) //nolint:gocritic
+			log.Fatalf("Error loading CGroupSKB eBPF objects: %v", err)
 		}
 
 		defer func() { _ = objsCgroupSkb.Close() }()
@@ -254,6 +275,10 @@ func run() int {
 func warnOnMultipleCaptureModes() {
 	captureModes := 0
 
+	if *useDrops {
+		captureModes++
+	}
+
 	if *useCGroup != "" {
 		captureModes++
 	}
@@ -267,7 +292,7 @@ func warnOnMultipleCaptureModes() {
 	}
 
 	if captureModes > 1 {
-		log.Printf("Warning: multiple capture modes specified; precedence is --cgroup > --kprobes > --xdp > TC (default)")
+		log.Printf("Warning: multiple capture modes specified; precedence is --drops > --cgroup > --kprobes > --xdp > TC (default)")
 	}
 }
 
@@ -371,7 +396,7 @@ func runCLI(ctx context.Context, cancel context.CancelFunc,
 	case *jsonOutput:
 		outputJSON(topRows(m, *topN))
 	default:
-		fmt.Print(outputPlain(topRows(m, *topN), *useKProbes || *useCGroup != ""))
+		fmt.Print(outputPlain(topRows(m, *topN), processInfoMode()))
 	}
 
 	return false, nil
@@ -504,7 +529,7 @@ func runInterval(ctx context.Context, pktCount, l7Map, totalCount *ebpf.Map, sta
 			case *jsonOutput:
 				outputJSON(topRows(m, *topN))
 			default:
-				fmt.Print(outputPlain(topRows(m, *topN), *useKProbes || *useCGroup != ""))
+				fmt.Print(outputPlain(topRows(m, *topN), processInfoMode()))
 			}
 		}
 
@@ -568,6 +593,7 @@ func loadAndPatchSpec(name string, loader func() (*ebpf.CollectionSpec, error),
 	applyArpEnabled(spec)
 	applyAggregateOnly(spec)
 	applyFlowFilter(spec)
+	applyMarkFilter(spec)
 
 	return spec
 }
@@ -660,6 +686,31 @@ func applyFlowFilter(spec *ebpf.CollectionSpec) {
 	if f.protos != nil {
 		set("filter_protos_on", uint8(1))
 		set("filter_protos", f.bpfProtos())
+	}
+
+	if f.netns != nil {
+		set("filter_netns_cnt", uint32(len(f.netns))) //nolint:gosec // capped at filterMaxNetns
+		set("filter_netns", f.bpfNetns())
+	}
+}
+
+// applyMarkFilter copies --mark into the BPF filter_mark constants. Specs
+// without them (the cgroup_mkdir tracer) are skipped; a failed Set is fatal
+// for the same reason as in applyFlowFilter.
+func applyMarkFilter(spec *ebpf.CollectionSpec) {
+	if markMask == 0 {
+		return
+	}
+
+	for name, value := range map[string]uint32{"filter_mark": markValue, "filter_mark_mask": markMask} {
+		v, ok := spec.Variables[name]
+		if !ok || v == nil {
+			return
+		}
+
+		if err := v.Set(value); err != nil {
+			log.Fatalf("Error setting BPF variable %q: %v", name, err)
+		}
 	}
 }
 
