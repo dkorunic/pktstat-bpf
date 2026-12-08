@@ -44,6 +44,7 @@ const (
 	protoGRE    = "GRE"
 	protoOSPF   = "OSPFIGP"
 	protoARP    = "ARP"
+	protoL2     = "L2"
 	protoRetx   = "TCP-RETX"
 )
 
@@ -249,7 +250,7 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 			addrBuf = v.DstIP.AppendTo(addrBuf[:0])
 			sb.Write(addrBuf)
 			sb.WriteString(", inner: ")
-			sb.WriteString(greInnerName(v.SrcPort))
+			sb.WriteString(etherTypeName(v.SrcPort))
 			sb.WriteString(", flags: 0x")
 			addrBuf = appendHex16(addrBuf[:0], v.DstPort)
 			sb.Write(addrBuf)
@@ -273,6 +274,16 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 			sb.Write(addrBuf)
 			sb.WriteString(", op: ")
 			sb.WriteString(arpOpName(v.SrcPort))
+		case protoL2:
+			if v.SrcMAC != "" {
+				sb.WriteString(", src: ")
+				sb.WriteString(v.SrcMAC)
+				sb.WriteString(", dst: ")
+				sb.WriteString(v.DstMAC)
+			}
+
+			sb.WriteString(", type: ")
+			sb.WriteString(l2TypeName(v.SrcPort, v.DstPort))
 		default:
 			sb.WriteString(", src: ")
 			addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
@@ -356,6 +367,7 @@ func (e *statEntry) MarshalJSON() ([]byte, error) {
 		SPI      *uint32 `json:"spi,omitempty"`
 		GREFlags *uint16 `json:"greFlags,omitempty"`
 		ARPOp    string  `json:"arpOp,omitempty"`
+		L2Type   string  `json:"l2Type,omitempty"`
 		OSPFType string  `json:"ospfType,omitempty"`
 		GREInner string  `json:"greInner,omitempty"`
 		TCPFlags string  `json:"tcpFlags,omitempty"`
@@ -370,11 +382,13 @@ func (e *statEntry) MarshalJSON() ([]byte, error) {
 		ext.SPI = &spi
 	case protoARP:
 		ext.ARPOp = arpOpName(e.SrcPort)
+	case protoL2:
+		ext.L2Type = l2TypeName(e.SrcPort, e.DstPort)
 	case protoOSPF:
 		ext.OSPFType = ospfTypeName(e.SrcPort)
 		ext.OSPFVer = uint8(e.DstPort) //nolint:gosec // OSPF version is 2 or 3
 	case protoGRE:
-		ext.GREInner = greInnerName(e.SrcPort)
+		ext.GREInner = etherTypeName(e.SrcPort)
 		flags := e.DstPort
 		ext.GREFlags = &flags
 	}
@@ -532,6 +546,16 @@ const (
 )
 
 // netKey maps an address to its enclosing /24 (IPv4) or /64 (IPv6).
+// endpoint is a row's address for grouping: the IP, or the MAC of an L2 row
+// ("" — grouped under aggUnknown — when it has neither).
+func endpoint(a netip.Addr, mac string) string {
+	if a.IsValid() {
+		return a.String()
+	}
+
+	return mac
+}
+
 func netKey(a netip.Addr) string {
 	if !a.IsValid() {
 		return "" // grouped under aggUnknown
@@ -554,15 +578,15 @@ var aggKeyFuncs = map[string]func(statEntry) string{
 	"cgroup":    func(e statEntry) string { return e.CGroup },
 	"comm":      func(e statEntry) string { return e.Comm },
 	"proto":     func(e statEntry) string { return e.Proto },
-	"srcip":     func(e statEntry) string { return e.SrcIP.String() },
-	"dstip":     func(e statEntry) string { return e.DstIP.String() },
+	"srcip":     func(e statEntry) string { return endpoint(e.SrcIP, e.SrcMAC) },
+	"dstip":     func(e statEntry) string { return endpoint(e.DstIP, e.DstMAC) },
 	"pid":       func(e statEntry) string { return strconv.FormatInt(int64(e.Pid), 10) },
 	"l7":        func(e statEntry) string { return e.AppProto },
 	"srcport":   func(e statEntry) string { return portKey(e.Proto, e.SrcPort) },
 	"dstport":   func(e statEntry) string { return portKey(e.Proto, e.DstPort) },
 	"srcnet":    func(e statEntry) string { return netKey(e.SrcIP) },
 	"dstnet":    func(e statEntry) string { return netKey(e.DstIP) },
-	"pair":      func(e statEntry) string { return e.SrcIP.String() + " -> " + e.DstIP.String() },
+	"pair":      func(e statEntry) string { return endpoint(e.SrcIP, e.SrcMAC) + " -> " + endpoint(e.DstIP, e.DstMAC) },
 	"dir":       func(e statEntry) string { return e.Dir },
 	"pod":       func(e statEntry) string { return podFromCgroup(e.CGroup) },
 	netnsKey:    netnsLabel,
@@ -1018,6 +1042,8 @@ func parseHostOrPrefix(s string) (netip.Prefix, error) {
 type flowID struct {
 	SrcIP    netip.Addr
 	DstIP    netip.Addr
+	SrcMAC   string
+	DstMAC   string
 	Proto    string
 	Dir      string
 	Comm     string
@@ -1053,7 +1079,7 @@ func flowDeltas(rows []statEntry, prev *map[flowID]flowCounters, dur float64, pa
 	for i := range rows {
 		e := &rows[i]
 		id := flowID{
-			SrcIP: e.SrcIP, DstIP: e.DstIP, Proto: e.Proto, Dir: e.Dir, Comm: e.Comm,
+			SrcIP: e.SrcIP, DstIP: e.DstIP, SrcMAC: e.SrcMAC, DstMAC: e.DstMAC, Proto: e.Proto, Dir: e.Dir, Comm: e.Comm,
 			CGroupID: e.cgroupID, Pid: e.Pid, SrcPort: e.SrcPort, DstPort: e.DstPort,
 			Reason: e.Reason, Netns: e.Netns,
 		}

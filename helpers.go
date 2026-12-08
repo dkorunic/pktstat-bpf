@@ -73,6 +73,7 @@ var protoNames = func() [256]string {
 		141: "WESP",
 		142: "ROHC",
 		143: "Ethernet",
+		252: "L2",       // synthetic; non-IP frame keyed by EtherType
 		253: "TCP-RETX", // synthetic; TCP retransmission
 		254: "ARP",      // synthetic; not a real IP protocol
 	} {
@@ -118,22 +119,78 @@ func arpOpName(op uint16) string {
 	return strconv.FormatUint(uint64(op), 10)
 }
 
-// greInnerNames maps known EtherTypes used as the GRE inner-protocol field.
-var greInnerNames = map[uint16]string{
+// etherTypeNames maps EtherTypes, as seen in L2 rows and the GRE
+// inner-protocol field. 0x0001/0x0004 are the kernel's skb->protocol values
+// for 802.3 frames (ETH_P_802_3 / ETH_P_802_2).
+var etherTypeNames = map[uint16]string{
+	0x0001: "802.3",
+	0x0004: "LLC",
 	0x0800: "IPv4",
-	0x86DD: "IPv6",
+	0x0806: "ARP",
+	0x22F0: "AVTP",
 	0x6558: "TransEth",
+	0x86DD: "IPv6",
+	0x8809: "Slow", // LACP, marker, OAM
 	0x8847: "MPLS",
 	0x8848: "MPLS-MC",
-	0x0806: "ARP",
+	0x8863: "PPPoE-D",
+	0x8864: "PPPoE-S",
+	0x888E: "EAPOL",
+	0x8892: "PROFINET",
+	0x88A4: "EtherCAT",
+	0x88B8: "GOOSE",
+	0x88BA: "SV",
+	0x88CC: "LLDP",
+	0x88E3: "MRP",
+	0x88E5: "MACsec",
+	0x88F7: "PTP",
+	0x893A: "IEEE1905",
 }
 
-func greInnerName(t uint16) string {
-	if s, ok := greInnerNames[t]; ok {
+func etherTypeName(t uint16) string {
+	if s, ok := etherTypeNames[t]; ok {
 		return s
 	}
 
 	return "0x" + strconv.FormatUint(uint64(t), 16)
+}
+
+// ethPLLC is the L2-row EtherType slot for 802.3/LLC frames (ETH_P_802_2);
+// their DSAP sits in the dst_port slot.
+const ethPLLC = 0x0004
+
+// llcSAPNames maps well-known LLC DSAPs.
+var llcSAPNames = map[uint16]string{
+	0x42: "STP",
+	0xAA: "SNAP",
+	0xE0: "IPX",
+	0xF0: "NetBIOS",
+	0xFE: "OSI", // IS-IS, ES-IS
+}
+
+// l2TypeName names an L2 row: its EtherType, plus the DSAP for LLC frames
+// (absent in --drops, which has no MAC header to read it from).
+func l2TypeName(etype, dsap uint16) string {
+	s := etherTypeName(etype)
+	if etype != ethPLLC || dsap == 0 {
+		return s
+	}
+
+	if n, ok := llcSAPNames[dsap]; ok {
+		return s + "/" + n
+	}
+
+	return s + "/0x" + strconv.FormatUint(uint64(dsap), 16)
+}
+
+// macFromKey formats the MAC an L2 row keeps in an address slot's first six
+// bytes; "" when unset (--drops reads no MAC header).
+func macFromKey(b [16]byte) string {
+	if [6]byte(b[:6]) == [6]byte{} {
+		return ""
+	}
+
+	return net.HardwareAddr(b[:6]).String()
 }
 
 // L7 app-proto IDs; must match APP_PROTO_* in bpf/counter.h.
@@ -148,6 +205,10 @@ const (
 	appProtoMQTT      uint8 = 7
 	appProtoWireGuard uint8 = 8
 	appProtoMemcached uint8 = 9
+	appProtoISOTSAP   uint8 = 10
+	appProtoDNP3      uint8 = 11
+	appProtoOPCUA     uint8 = 12
+	appProtoIEC104    uint8 = 13
 )
 
 // appProtoNames maps the app-proto enum to display strings. Unknown
@@ -163,6 +224,10 @@ var appProtoNames = [...]string{
 	appProtoMQTT:      "MQTT",
 	appProtoWireGuard: "WireGuard",
 	appProtoMemcached: "Memcached",
+	appProtoISOTSAP:   "ISO-TSAP",
+	appProtoDNP3:      "DNP3",
+	appProtoOPCUA:     "OPC-UA",
+	appProtoIEC104:    "IEC104",
 }
 
 // appProtoToString returns the display name for an L7 app-proto identifier.

@@ -524,7 +524,7 @@ func fillFlowRow(row []*tview.TableCell, v statEntry, showProcInfo bool, addrBuf
 		row[6].Text = string(addrBuf)
 		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
 		row[7].Text = string(addrBuf)
-		row[8].Text = greInnerName(v.SrcPort)
+		row[8].Text = etherTypeName(v.SrcPort)
 		addrBuf = append(addrBuf[:0], '0', 'x')
 		addrBuf = appendHex16(addrBuf, v.DstPort)
 		row[9].Text = string(addrBuf)
@@ -543,6 +543,11 @@ func fillFlowRow(row []*tview.TableCell, v statEntry, showProcInfo bool, addrBuf
 		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
 		row[7].Text = string(addrBuf)
 		row[8].Text = arpOpName(v.SrcPort)
+		row[9].Text = ""
+	case protoL2:
+		row[6].Text = v.SrcMAC
+		row[7].Text = v.DstMAC
+		row[8].Text = l2TypeName(v.SrcPort, v.DstPort)
 		row[9].Text = ""
 	default:
 		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])

@@ -58,7 +58,7 @@ func TestARPOpName(t *testing.T) {
 	}
 }
 
-func TestGREInnerName(t *testing.T) {
+func TestEtherTypeName(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
@@ -71,13 +71,14 @@ func TestGREInnerName(t *testing.T) {
 		{0x8847, "MPLS"},
 		{0x8848, "MPLS-MC"},
 		{0x0806, "ARP"},
+		{0x88CC, "LLDP"},
 		{0x1234, "0x1234"},
 	}
 
 	for _, c := range cases {
-		got := greInnerName(c.in)
+		got := etherTypeName(c.in)
 		if got != c.want {
-			t.Errorf("greInnerName(0x%04x) = %q, want %q", c.in, got, c.want)
+			t.Errorf("etherTypeName(0x%04x) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }
@@ -130,6 +131,7 @@ func TestProtoToString(t *testing.T) {
 		{"IPv6-ICMP", 58, "IPv6-ICMP"},
 		{"OSPFIGP", 89, "OSPFIGP"},
 		{"SCTP", 132, "SCTP"},
+		{"L2 synthetic", 252, "L2"},
 		{"TCP-RETX synthetic", 253, "TCP-RETX"},
 		{"ARP synthetic", 254, "ARP"},
 		// Unregistered values fall through to "Unknown".
@@ -137,7 +139,7 @@ func TestProtoToString(t *testing.T) {
 		// 255 is IANA-Reserved and never emitted by the BPF side.
 		{"reserved 255", 255, "Unknown"},
 		{"unassigned 200", 200, "Unknown"},
-		{"unassigned 252", 252, "Unknown"},
+		{"unassigned 251", 251, "Unknown"},
 	}
 
 	for _, c := range cases {
@@ -226,5 +228,38 @@ func TestDNSRcodeName(t *testing.T) {
 		if got := dnsRcodeName(rcode); got != want {
 			t.Errorf("dnsRcodeName(%d) = %q, want %q", rcode, got, want)
 		}
+	}
+}
+
+func TestL2TypeName(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		want        string
+		etype, dsap uint16
+	}{
+		{"LLDP", 0x88CC, 0},
+		{"LLC/STP", ethPLLC, 0x42},
+		{"LLC/0x6", ethPLLC, 0x06},
+		{"LLC", ethPLLC, 0},        // --drops: no DSAP
+		{"PROFINET", 0x8892, 0x42}, // DSAP only applies to LLC
+	}
+
+	for _, c := range cases {
+		if got := l2TypeName(c.etype, c.dsap); got != c.want {
+			t.Errorf("l2TypeName(0x%04x, 0x%02x) = %q, want %q", c.etype, c.dsap, got, c.want)
+		}
+	}
+}
+
+func TestMacFromKey(t *testing.T) {
+	t.Parallel()
+
+	if got := macFromKey([16]byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x0E}); got != "01:80:c2:00:00:0e" {
+		t.Errorf("macFromKey = %q", got)
+	}
+
+	if got := macFromKey([16]byte{}); got != "" {
+		t.Errorf("macFromKey(zero) = %q, want empty", got)
 	}
 }

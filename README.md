@@ -9,11 +9,11 @@
 
 pktstat-bpf is a lightweight replacement for the ncurses/libpcap-based [pktstat](https://github.com/dleonard0/pktstat), powered by Linux eBPF ([extended Berkeley Packet Filter](https://prototype-kernel.readthedocs.io/en/latest/bpf/)). It can gather packet statistics even under **very high traffic volumes** — typically several million packets per second on an average server. In high-volume scenarios such as DoS attacks, traditional packet capture solutions often become unreliable due to packet loss; eBPF-based capture is a more robust alternative.
 
-At the end of execution, the program displays per-IP and per-protocol statistics — including L7 protocol identification for HTTP, TLS, QUIC, SSH, RDP, PostgreSQL, MQTT, WireGuard, and Memcached — sorted by per-connection bitrate, packet count, and (source IP:port, destination IP:port) tuples.
+At the end of execution, the program displays per-IP and per-protocol statistics — including L7 protocol identification for HTTP, TLS, QUIC, SSH, RDP, PostgreSQL, MQTT, WireGuard, and Memcached, plus the industrial protocols ISO-TSAP (S7comm, IEC 61850 MMS), DNP3, OPC UA and IEC 60870-5-104 — sorted by per-connection bitrate, packet count, and (source IP:port, destination IP:port) tuples.
 
 The program consists of [eBPF code written in C](bpf/) and a pure-Go userland component that parses and displays final IP/port/protocol/bitrate statistics. The Go component uses the [cilium/ebpf](https://github.com/cilium/ebpf) library to load and run the eBPF program and to interact with the eBPF map.
 
-By default, the eBPF component uses **TC** (Traffic Control) eBPF hooks with TCX attaching, requiring at minimum Linux kernel **v6.6**, and collects both ingress and egress traffic statistics for TCP, UDP, ICMPv4, ICMPv6, ARP, IPSEC (ESP and AH), GRE, and OSPF. It can also switch to the faster [XDP](https://github.com/xdp-project/xdp-tutorial) (eXpress Data Path) hook at the cost of **losing egress statistics**, since XDP operates only in the ingress path. XDP mode requires at minimum Linux kernel **v5.9** due to its program-to-interface attachment API. Some distributions (notably Red Hat Enterprise Linux) have backported XDP/TC patches, so the eBPF program may work on older kernels as well (see Requirements for details).
+By default, the eBPF component uses **TC** (Traffic Control) eBPF hooks with TCX attaching, requiring at minimum Linux kernel **v6.6**, and collects both ingress and egress traffic statistics for TCP, UDP, ICMPv4, ICMPv6, ARP, IPSEC (ESP and AH), GRE, and OSPF. Every other Ethernet frame (LLDP, STP, PROFINET, MPLS, PPPoE, LACP, …) is counted too, as an `L2` row keyed by source/destination MAC and EtherType. It can also switch to the faster [XDP](https://github.com/xdp-project/xdp-tutorial) (eXpress Data Path) hook at the cost of **losing egress statistics**, since XDP operates only in the ingress path. XDP mode requires at minimum Linux kernel **v5.9** due to its program-to-interface attachment API. Some distributions (notably Red Hat Enterprise Linux) have backported XDP/TC patches, so the eBPF program may work on older kernels as well (see Requirements for details).
 
 Alternatively, the tool can use **KProbes** to monitor TCP, UDP, ICMPv4, and ICMPv6 traffic across all containers, Kubernetes pods, NAT translations, and forwarded flows. In this mode, it also displays the process ID, process name, and cgroup path for traffic sent or delivered to a userspace application. KProbes operate closest to userspace and therefore have the highest overhead, but they provide uniquely useful process-level visibility. The hard dependency for KProbes is a [BTF-enabled](https://docs.ebpf.io/concepts/btf/) kernel. The program resolves kernel-level cgroup IDs to cgroup paths (under `/sys/fs/cgroup`) by scanning the cgroup filesystem and consuming kernel cgroup mkdir events via [dedicated eBPF code](bpf/cgroup.bpf.c).
 
@@ -273,7 +273,7 @@ pktstat-bpf --host 10.0.0.0/8 --port 5432 --proto tcp
 
 `--netns` keeps only traffic in the given network namespaces: names from `ip netns` (`/run/netns`), inode numbers (`ls -iL /proc/PID/ns/net`), or paths such as `/proc/1234/ns/net`, up to 8 of them. It needs `--kprobes`, `--cgroup` or `--drops`; TC and XDP capture one interface, which lives in a single namespace anyway. `--mark MARK[/MASK]` keeps only packets whose firewall mark matches (`--mark 0x10`, `--mark 0xa00/0xf00`), in TC, cgroup and drops modes.
 
-`--host` accepts addresses and CIDR prefixes, matched against either end of the flow. `--port` only matches TCP and UDP, because ICMP, IPsec, GRE, OSPF and ARP use the port fields for other metadata. `--proto` takes the protocol names shown in the output, case-insensitive (`tcp`, `udp`, `icmpv4`, `ipv6-icmp`, `gre`, `arp`, …), and an unknown name is rejected. `--host` accepts up to 16 entries.
+`--host` accepts addresses and CIDR prefixes, matched against either end of the flow. `--port` only matches TCP and UDP, because ICMP, IPsec, GRE, OSPF and ARP use the port fields for other metadata. `--proto` takes the protocol names shown in the output, case-insensitive (`tcp`, `udp`, `icmpv4`, `ipv6-icmp`, `gre`, `arp`, `l2`, …), and an unknown name is rejected. `--host` accepts up to 16 entries.
 
 The filters are compiled into the eBPF programs at load time, so filtered-out traffic is dropped in the kernel before it is counted. That has three effects:
 - It never takes up `pkt_count` or `flow_app_proto` entries, which matters on a busy host where you only care about a few flows.
@@ -336,6 +336,17 @@ pktstat-bpf --drops --netns web --exit-over-pps 100 --timeout 10s
 `--max-entries <n>` overrides the compile-time default `MaxEntries` for all sized BPF maps: `pkt_count` (per-flow counters), `flow_app_proto` (L7 labels), and `sock_info` (PID attribution in cgroup mode). A value of `0` keeps the default. Increase it on very busy systems where flow cardinality exceeds the default and you observe truncated output.
 
 `--no-arp` disables ARP capture in TC and XDP modes. ARP is enabled by default; pass this flag to skip the `parse_arp` dispatch entirely (e.g. on hosts where ARP traffic is noise). The flag is a no-op in KProbes and cgroup modes, which do not see ARP.
+
+### Non-IP (L2) frames
+
+In TC and XDP modes, Ethernet frames that are neither IP nor (parsed) ARP become `L2` rows instead of being skipped, so they show up in the flow list and in the totals:
+
+```
+bitrate: 1.0 kbps, packets: 17, bytes: 1020, proto: L2, dir: in, src: 02:00:00:00:00:02, dst: 01:80:c2:00:00:0e, type: LLDP
+bitrate: 1.0 kbps, packets: 17, bytes: 1020, proto: L2, dir: in, src: 02:00:00:00:00:02, dst: 01:80:c2:00:00:00, type: LLC/STP
+```
+
+`type` is the EtherType by name (LLDP, PROFINET, MPLS, PPPoE-D/-S, Slow (LACP), MACsec, PTP, EtherCAT, GOOSE, SV, EAPOL, …) or as hex; 802.3 frames show as `LLC`, followed by the DSAP (`STP`, `SNAP`, `OSI`, …). JSON rows carry `srcMac`, `dstMac` and `l2Type` and leave `srcIp`/`dstIp` empty. `--drops` reports frames dropped before an IP header could be read the same way, without MACs (e.g. `type: LLDP, reason: UNHANDLED_PROTO` on a host running no LLDP agent). `--proto l2` selects these rows; `--host` never matches them, since they have no IP address.
 
 ### Aggregate output
 

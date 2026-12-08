@@ -498,3 +498,23 @@ func TestReadFlowAppProtoNilMap(t *testing.T) {
 		t.Errorf("readFlowAppProto(nil) = %v, want nil", got)
 	}
 }
+
+func TestAddStatsL2(t *testing.T) {
+	t.Parallel()
+
+	var key tcStatkey
+
+	key.Proto = protoL2Num
+	key.SrcPort = 0x88CC // LLDP
+	copy(key.Srcip.In6U.U6Addr8[:], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01})
+	copy(key.Dstip.In6U.U6Addr8[:], []byte{0x01, 0x80, 0xC2, 0x00, 0x00, 0x0E})
+
+	e := addStats(nil, key, tcStatvalue{Packets: 1, Bytes: 60}, nil, 1.0)[0]
+	if e.Proto != protoL2 || e.SrcMAC != "02:00:00:00:00:01" || e.DstMAC != "01:80:c2:00:00:0e" {
+		t.Errorf("L2 row = proto %q src %q dst %q", e.Proto, e.SrcMAC, e.DstMAC)
+	}
+
+	if e.SrcIP.IsValid() || e.DstIP.IsValid() {
+		t.Errorf("L2 row has IPs %v -> %v, want none", e.SrcIP, e.DstIP)
+	}
+}

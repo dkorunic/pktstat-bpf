@@ -41,6 +41,11 @@
 // ARP EtherType (RFC 826).
 #define ETH_P_ARP 0x0806
 
+// Below 0x0600 the Ethernet type field is an 802.3 length (LLC follows);
+// the kernel then sets skb->protocol to ETH_P_802_2.
+#define ETH_P_802_3_MIN 0x0600
+#define ETH_P_802_2 0x0004
+
 // VLAN tag EtherTypes (802.1Q single, 802.1ad outer).
 #define ETH_P_8021Q 0x8100
 #define ETH_P_8021AD 0x88A8
@@ -51,10 +56,13 @@
 #define IPPROTO_AH 51
 #define IPPROTO_OSPF 89
 
-// Synthetic statkey.proto values (254 IANA-reserved, 253 unassigned).
-// 254=ARP (L2-only). 253=TCP retransmission.
+// Synthetic statkey.proto values (254 IANA-reserved, 253/252 unassigned).
+// 254=ARP (L2-only). 253=TCP retransmission. 252=any other non-IP frame:
+// MACs in srcip/dstip bytes 0-5, EtherType in src_port (ETH_P_802_2 for
+// LLC, whose DSAP goes in dst_port).
 #define PROTO_ARP_FAKE 254
 #define PROTO_TCP_RETX 253
+#define PROTO_L2_FAKE 252
 
 // statkey.dir: traffic direction relative to the observed host/interface.
 // 0 (DIR_UNKNOWN) only appears if a writer forgets to set it.
@@ -85,6 +93,10 @@
 #define APP_PROTO_MQTT      7
 #define APP_PROTO_WIREGUARD 8
 #define APP_PROTO_MEMCACHED 9
+#define APP_PROTO_ISOTSAP   10
+#define APP_PROTO_DNP3      11
+#define APP_PROTO_OPCUA     12
+#define APP_PROTO_IEC104    13
 
 // L4 payload peek size; 12 covers QUIC version + HTTP/TLS 5-byte disambig.
 #define L7_PEEK_LEN 12

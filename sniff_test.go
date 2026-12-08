@@ -19,13 +19,19 @@ const (
 // peek is the L4 payload's first bytes (up to L7_PEEK_LEN=12). l4proto is
 // the L4 transport (IPPROTO_TCP for HTTP/TLS, IPPROTO_UDP for DTLS/QUIC).
 // Returns one of the appProto* constants.
-func sniffAppProtoGo(peek []byte, l4proto uint8) uint8 { //nolint:gocyclo
+func sniffAppProtoGo(peek []byte, l4proto uint8) uint8 { //nolint:gocyclo,maintidx // mirrors one C function branch for branch
 	if len(peek) < 5 {
 		return appProtoUnknown
 	}
 
 	w := uint32(peek[0])<<24 | uint32(peek[1])<<16 | uint32(peek[2])<<8 | uint32(peek[3])
 	b4 := peek[4]
+
+	// DNP3 (TCP or UDP): link header 05 64, length >= 5, CRC-16/DNP at 8-9.
+	if len(peek) >= 12 && peek[0] == 0x05 && peek[1] == 0x64 && peek[2] >= 5 &&
+		dnp3CRCGo(peek[:8]) == uint16(peek[8])|uint16(peek[9])<<8 {
+		return appProtoDNP3
+	}
 
 	if l4proto == ipprotoTCP { //nolint:nestif
 		// HTTP method/response/h2c preface; 5-byte check cuts false positives.
@@ -74,10 +80,22 @@ func sniffAppProtoGo(peek []byte, l4proto uint8) uint8 { //nolint:gocyclo
 			return appProtoTLS
 		}
 
-		// RDP: TPKT v3 (03 00) + COTP CR/CC (E0/D0) at byte 5; only initial handshake.
-		if peek[0] == 0x03 && peek[1] == 0x00 && len(peek) >= 6 &&
+		// TPKT + COTP CR/CC: byte 11 C0..C2 (TPDU size / TSAP) is ISO-on-TCP, else RDP.
+		if peek[0] == 0x03 && peek[1] == 0x00 && len(peek) >= 12 &&
 			(peek[5] == 0xE0 || peek[5] == 0xD0) {
+			if peek[11] >= 0xC0 && peek[11] <= 0xC2 {
+				return appProtoISOTSAP
+			}
+
 			return appProtoRDP
+		}
+
+		// TPKT + COTP DT carrying S7comm (0x32, ROSCTR 1/2/3/7) or S7comm-plus (0x72, v1..3).
+		if peek[0] == 0x03 && peek[1] == 0x00 && len(peek) >= 12 &&
+			peek[4] == 0x02 && peek[5] == 0xF0 && peek[6] == 0x80 &&
+			((peek[7] == 0x32 && (peek[8] == 1 || peek[8] == 2 || peek[8] == 3 || peek[8] == 7)) ||
+				(peek[7] == 0x72 && peek[8] >= 1 && peek[8] <= 3)) {
+			return appProtoISOTSAP
 		}
 
 		// Memcached binary: magic 0x80/0x81, opcode <= 0x26 (std+SASL), data_type=0.
@@ -93,6 +111,24 @@ func sniffAppProtoGo(peek []byte, l4proto uint8) uint8 { //nolint:gocyclo
 			if (w2 == 0x00030000 && w > 7 && w < 0x01000000) ||
 				w2 == 0x04D2162F || w2 == 0x04D2162E {
 				return appProtoPostgres
+			}
+
+			// OPC UA binary: type + chunk type + LE u32 size in [8, 16 MiB).
+			t3 := w >> 8
+			sz := uint32(b4) | uint32(peek[5])<<8 | uint32(peek[6])<<16
+
+			if peek[7] == 0 && sz >= 8 &&
+				(((t3 == 0x48454C || t3 == 0x41434B || t3 == 0x4F504E ||
+					t3 == 0x434C4F || t3 == 0x455252 || t3 == 0x524845) && peek[3] == 'F') ||
+					(t3 == 0x4D5347 && (peek[3] == 'F' || peek[3] == 'C' || peek[3] == 'A'))) {
+				return appProtoOPCUA
+			}
+
+			// IEC 60870-5-104 I-frame.
+			if len(peek) >= 12 && peek[0] == 0x68 && peek[1] >= 10 && peek[1] <= 253 &&
+				peek[2]&1 == 0 && b4&1 == 0 && iec104TypeOKGo(peek[6]) &&
+				peek[7]&0x7F != 0 && peek[8]&0x3F >= 1 && peek[8]&0x3F <= 47 {
+				return appProtoIEC104
 			}
 
 			// MQTT CONNECT: 0x10 + rem-len<128 + name "MQTT" (v3.1.1/5.0) or "MQIsdp" (v3.1).
@@ -130,6 +166,32 @@ func sniffAppProtoGo(peek []byte, l4proto uint8) uint8 { //nolint:gocyclo
 	}
 
 	return appProtoUnknown
+}
+
+// dnp3CRCNib mirrors dnp3_crc_nib: CRC-16/DNP (reflected 0xA6BC) per nibble.
+var dnp3CRCNib = [16]uint16{
+	0x0000, 0xB26B, 0x29AF, 0x9BC4, 0x535E, 0xE135, 0x7AF1, 0xC89A,
+	0xA6BC, 0x14D7, 0x8F13, 0x3D78, 0xF5E2, 0x4789, 0xDC4D, 0x6E26,
+}
+
+// dnp3CRCGo mirrors dnp3_crc (CRC-16/DNP); the sniffer passes the 8-byte header.
+func dnp3CRCGo(b []byte) uint16 {
+	var crc uint16
+
+	for _, c := range b {
+		crc ^= uint16(c)
+		crc = crc>>4 ^ dnp3CRCNib[crc&0xF]
+		crc = crc>>4 ^ dnp3CRCNib[crc&0xF]
+	}
+
+	return ^crc
+}
+
+// iec104TypeOKGo mirrors iec104_type_ok.
+func iec104TypeOKGo(t uint8) bool {
+	return (t >= 1 && t <= 21) || (t >= 30 && t <= 40) || (t >= 45 && t <= 51) ||
+		(t >= 58 && t <= 64) || t == 70 || (t >= 100 && t <= 107) ||
+		(t >= 110 && t <= 113) || (t >= 120 && t <= 127)
 }
 
 func TestSniffAppProtoHTTP(t *testing.T) {
@@ -395,5 +457,62 @@ func TestSniffAppProtoMemcached(t *testing.T) {
 		if got != appProtoMemcached {
 			t.Errorf("%s: got %d, want Memcached (%d)", c.name, got, appProtoMemcached)
 		}
+	}
+}
+
+func TestSniffAppProtoICS(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		in      []byte
+		l4proto uint8
+		want    uint8
+	}{
+		// S7comm COTP CR: src-TSAP param (C1) first.
+		{"S7 COTP CR", []byte{0x03, 0x00, 0x00, 0x16, 0x11, 0xE0, 0x00, 0x00, 0x00, 0x01, 0x00, 0xC1}, ipprotoTCP, appProtoISOTSAP},
+		// MMS COTP CC: TPDU-size param (C0) first.
+		{"MMS COTP CC", []byte{0x03, 0x00, 0x00, 0x16, 0x11, 0xD0, 0x00, 0x01, 0x00, 0x01, 0x00, 0xC0}, ipprotoTCP, appProtoISOTSAP},
+		// S7comm Job (ROSCTR 1) in a COTP DT, as seen mid-session.
+		{"S7comm DT job", []byte{0x03, 0x00, 0x00, 0x1F, 0x02, 0xF0, 0x80, 0x32, 0x01, 0x00, 0x00, 0x05}, ipprotoTCP, appProtoISOTSAP},
+		{"S7comm-plus DT", []byte{0x03, 0x00, 0x00, 0x1F, 0x02, 0xF0, 0x80, 0x72, 0x01, 0x00, 0x14, 0x31}, ipprotoTCP, appProtoISOTSAP},
+		// RDP CR carrying a "Cookie: mstshash=" (byte 11 'C') and an rdpNegReq (01).
+		{"RDP CR cookie", []byte{0x03, 0x00, 0x00, 0x2B, 0x26, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, 'C'}, ipprotoTCP, appProtoRDP},
+		{"RDP CR negReq", []byte{0x03, 0x00, 0x00, 0x13, 0x0E, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}, ipprotoTCP, appProtoRDP},
+		// RDP MCS Connect-Initial (BER 7F 65) in a DT must not read as S7.
+		{"RDP MCS DT", []byte{0x03, 0x00, 0x01, 0xA0, 0x02, 0xF0, 0x80, 0x7F, 0x65, 0x82, 0x01, 0x94}, ipprotoTCP, appProtoUnknown},
+		// TPKT CR on a short peek cannot be split, so it stays UNKNOWN.
+		{"TPKT CR short peek", []byte{0x03, 0x00, 0x00, 0x16, 0x11, 0xE0, 0x00, 0x00}, ipprotoTCP, appProtoUnknown},
+		// DNP3 link headers with valid CRC (05 64 05 C9 01 00 00 04: CRC A6 57 LE; CRC-16/DNP check("123456789") = 0xEA82).
+		{"DNP3 TCP", []byte{0x05, 0x64, 0x05, 0xC9, 0x01, 0x00, 0x00, 0x04, 0xA6, 0x57, 0x00, 0x00}, ipprotoTCP, appProtoDNP3},
+		{"DNP3 UDP", []byte{0x05, 0x64, 0x05, 0xC9, 0x01, 0x00, 0x00, 0x04, 0xA6, 0x57, 0x00, 0x00}, ipprotoUDP, appProtoDNP3},
+		{"DNP3 bad CRC", []byte{0x05, 0x64, 0x05, 0xC9, 0x01, 0x00, 0x00, 0x04, 0xA6, 0x58, 0x00, 0x00}, ipprotoTCP, appProtoUnknown},
+		// OPC UA Hello (size 0x38) and a MSG chunk.
+		{"OPC UA HEL", []byte{'H', 'E', 'L', 'F', 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, ipprotoTCP, appProtoOPCUA},
+		{"OPC UA MSG", []byte{'M', 'S', 'G', 'F', 0x6E, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00}, ipprotoTCP, appProtoOPCUA},
+		{"OPC UA HEL not final", []byte{'H', 'E', 'L', 'C', 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, ipprotoTCP, appProtoUnknown},
+		{"OPC UA size too big", []byte{'M', 'S', 'G', 'F', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00}, ipprotoTCP, appProtoUnknown},
+		// IEC 104 I-frame: general interrogation (C_IC_NA_1 = 100), COT 6 (activation).
+		{"IEC104 GI", []byte{0x68, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x64, 0x01, 0x06, 0x00, 0x01, 0x00}, ipprotoTCP, appProtoIEC104},
+		// Measured value, short float (M_ME_NC_1 = 13), spontaneous (COT 3).
+		{"IEC104 M_ME_NC_1", []byte{0x68, 0x12, 0x02, 0x00, 0x04, 0x00, 0x0D, 0x01, 0x03, 0x00, 0x01, 0x00}, ipprotoTCP, appProtoIEC104},
+		{"IEC104 undefined type", []byte{0x68, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x16, 0x01, 0x06, 0x00, 0x01, 0x00}, ipprotoTCP, appProtoUnknown},
+		{"IEC104 S-frame ctrl", []byte{0x68, 0x0E, 0x01, 0x00, 0x00, 0x00, 0x64, 0x01, 0x06, 0x00, 0x01, 0x00}, ipprotoTCP, appProtoUnknown},
+		{"IEC104 COT 0", []byte{0x68, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x64, 0x01, 0x00, 0x00, 0x01, 0x00}, ipprotoTCP, appProtoUnknown},
+		{"IEC104 on UDP", []byte{0x68, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x64, 0x01, 0x06, 0x00, 0x01, 0x00}, ipprotoUDP, appProtoUnknown},
+	}
+
+	for _, c := range cases {
+		if got := sniffAppProtoGo(c.in, c.l4proto); got != c.want {
+			t.Errorf("%s: got %d (%s), want %d (%s)", c.name, got, appProtoToString(got), c.want, appProtoToString(c.want))
+		}
+	}
+}
+
+func TestDNP3CRCCheckValue(t *testing.T) {
+	t.Parallel()
+
+	if got := dnp3CRCGo([]byte("123456789")); got != 0xEA82 {
+		t.Errorf("CRC-16/DNP check = %04x, want ea82", got)
 	}
 }

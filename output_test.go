@@ -1656,3 +1656,31 @@ func TestIntervalTimeField(t *testing.T) {
 		}
 	}
 }
+
+func TestOutputL2Row(t *testing.T) {
+	t.Parallel()
+
+	e := statEntry{
+		Proto: protoL2, SrcMAC: "02:00:00:00:00:01", DstMAC: "01:80:c2:00:00:00",
+		SrcPort: ethPLLC, DstPort: 0x42, Packets: 1, Bytes: 60,
+	}
+
+	if out := outputPlain([]statEntry{e}, false); !strings.Contains(out, "src: 02:00:00:00:00:01, dst: 01:80:c2:00:00:00, type: LLC/STP") {
+		t.Errorf("outputPlain L2 row:\n%s", out)
+	}
+
+	js, err := json.Marshal(&e)
+	if err != nil {
+		t.Fatalf("MarshalJSON: %v", err)
+	}
+
+	for _, want := range []string{`"srcMac":"02:00:00:00:00:01"`, `"l2Type":"LLC/STP"`} {
+		if !strings.Contains(string(js), want) {
+			t.Errorf("JSON missing %q in %s", want, js)
+		}
+	}
+
+	if got := aggKeyFuncs["srcip"](e); got != e.SrcMAC {
+		t.Errorf("srcip group key = %q, want the MAC", got)
+	}
+}

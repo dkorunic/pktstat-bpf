@@ -338,9 +338,7 @@ func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow 
 		pid, reason = 0, dropReasonName(uint32(key.Pid)) //nolint:gosec // reason bits, not a pid
 	}
 
-	stats = append(stats, statEntry{
-		SrcIP:     bytesToAddr(key.Srcip.In6U.U6Addr8),
-		DstIP:     bytesToAddr(key.Dstip.In6U.U6Addr8),
+	e := statEntry{
 		Proto:     protoToString(key.Proto),
 		AppProto:  appProtoToString(proto),
 		Dir:       dirToString(key.Dir),
@@ -357,7 +355,17 @@ func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow 
 		CGroup:    cGroupToPath(key.Cgroupid),
 		TCPFlags:  val.TcpFlags,
 		cgroupID:  key.Cgroupid,
-	})
+	}
+
+	if key.Proto == protoL2Num {
+		e.SrcMAC = macFromKey(key.Srcip.In6U.U6Addr8)
+		e.DstMAC = macFromKey(key.Dstip.In6U.U6Addr8)
+	} else {
+		e.SrcIP = bytesToAddr(key.Srcip.In6U.U6Addr8)
+		e.DstIP = bytesToAddr(key.Dstip.In6U.U6Addr8)
+	}
+
+	stats = append(stats, e)
 
 	annotate(&stats[len(stats)-1], fk, rev)
 
@@ -496,6 +504,7 @@ func readFlowMapIter[K comparable, V any](m *ebpf.Map, out map[K]V) {
 const (
 	protoTCPRetx uint8 = 253
 	protoTCPNum  uint8 = 6
+	protoL2Num   uint8 = 252 // PROTO_L2_FAKE: MACs in the address slots
 )
 
 // statkeyToFlowkey derives the canonical 5-tuple flowkey from a tcStatkey,

@@ -144,6 +144,10 @@ static __attribute__((noinline)) bool filter_match(const statkey *key) {
   }
 
   if (filter_nets_cnt) {
+    // L2 rows carry MACs, not addresses: no host/net can match them.
+    if (key->proto == PROTO_L2_FAKE) {
+      return false;
+    }
 #pragma unroll
     for (__u32 i = 0; i < FILTER_MAX_NETS; i++) {
       if (i >= filter_nets_cnt) {
@@ -284,6 +288,36 @@ parse_ospf(void *transport, void *data_end, statkey *key) {
   return OK;
 }
 
+// CRC-16/DNP (reflected poly 0xA6BC) one nibble at a time.
+static const __u16 dnp3_crc_nib[16] = {
+    0x0000, 0xB26B, 0x29AF, 0x9BC4, 0x535E, 0xE135, 0x7AF1, 0xC89A,
+    0xA6BC, 0x14D7, 0x8F13, 0x3D78, 0xF5E2, 0x4789, 0xDC4D, 0x6E26,
+};
+
+// dnp3_crc is CRC-16/DNP (init 0, inverted) over a DNP3 link header's first
+// 8 bytes. Table-driven on purpose: the bitwise form's `poly & -(crc & 1)`
+// compiles to a jump per bit (BPF has no cmov), and 64 of them in a row
+// exhaust the verifier's 1M-instruction budget. Loads indexed by `& 0xF` add
+// no paths.
+static inline __attribute__((always_inline)) __u16 dnp3_crc(const __u8 *buf) {
+  __u16 crc = 0;
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    crc ^= buf[i];
+    crc = (crc >> 4) ^ dnp3_crc_nib[crc & 0xF];
+    crc = (crc >> 4) ^ dnp3_crc_nib[crc & 0xF];
+  }
+  return ~crc;
+}
+
+// iec104_type_ok reports whether t is an ASDU type IEC 60870-5-101/104
+// defines (process info, system info and parameters, file transfer).
+static inline __attribute__((always_inline)) bool iec104_type_ok(__u8 t) {
+  return (t >= 1 && t <= 21) || (t >= 30 && t <= 40) || (t >= 45 && t <= 51) ||
+         (t >= 58 && t <= 64) || t == 70 || (t >= 100 && t <= 107) ||
+         (t >= 110 && t <= 113) || (t >= 120 && t <= 127);
+}
+
 // sniff_app_proto identifies HTTP, TLS, or QUIC from a pre-read L7 payload
 // prefix. Pure logic over a fixed-size buffer — no memory access, no map
 // calls. The caller is responsible for filling `buf` from packet payload
@@ -298,6 +332,14 @@ sniff_app_proto(const __u8 *buf, __u32 peek_len, __u8 l4_proto) {
   __u32 w = ((__u32)buf[0] << 24) | ((__u32)buf[1] << 16) |
             ((__u32)buf[2] << 8) | (__u32)buf[3];
   __u8 b4 = buf[4];
+
+  // DNP3 (TCP or UDP 20000): link header 05 64, length >= 5, and the
+  // CRC-16/DNP over its first 8 bytes stored LE at bytes 8-9.
+  if (peek_len >= L7_PEEK_LEN && buf[0] == 0x05 && buf[1] == 0x64 &&
+      buf[2] >= 5 &&
+      dnp3_crc(buf) == (__u16)(buf[8] | ((__u16)buf[9] << 8))) {
+    return APP_PROTO_DNP3;
+  }
 
   if (l4_proto == IPPROTO_TCP) {
     switch (w) {
@@ -340,10 +382,25 @@ sniff_app_proto(const __u8 *buf, __u32 peek_len, __u8 l4_proto) {
       return APP_PROTO_TLS;
     }
 
-    // RDP: TPKT v3 (03 00) + COTP CR/CC (E0/D0) at byte 5; only initial handshake.
-    if (buf[0] == 0x03 && buf[1] == 0x00 && peek_len >= 6 &&
+    // TPKT v3 (03 00) + COTP CR/CC (E0/D0) at byte 5: RDP or ISO-on-TCP.
+    // Byte 11 is the first COTP parameter: S7comm and IEC 61850 MMS open
+    // with TPDU-size / TSAP params (C0/C1/C2); RDP with a cookie ('C'),
+    // rdpNegReq/Rsp (01..03) or none. Needs the full peek to tell them apart.
+    if (buf[0] == 0x03 && buf[1] == 0x00 && peek_len >= L7_PEEK_LEN &&
         (buf[5] == 0xE0 || buf[5] == 0xD0)) {
-      return APP_PROTO_RDP;
+      return (buf[11] >= 0xC0 && buf[11] <= 0xC2) ? APP_PROTO_ISOTSAP
+                                                  : APP_PROTO_RDP;
+    }
+
+    // TPKT + COTP DT (02 F0 80) carrying S7comm (0x32, ROSCTR 1/2/3/7) or
+    // S7comm-plus (0x72, version 1..3): PLC sessions live for days, so they
+    // are usually first seen mid-stream, long after the CR.
+    if (buf[0] == 0x03 && buf[1] == 0x00 && peek_len >= L7_PEEK_LEN &&
+        buf[4] == 0x02 && buf[5] == 0xF0 && buf[6] == 0x80 &&
+        ((buf[7] == 0x32 &&
+          (buf[8] == 1 || buf[8] == 2 || buf[8] == 3 || buf[8] == 7)) ||
+         (buf[7] == 0x72 && buf[8] >= 1 && buf[8] <= 3))) {
+      return APP_PROTO_ISOTSAP;
     }
 
     // Memcached binary: magic 0x80/0x81, opcode <= 0x26 (std+SASL), data_type=0.
@@ -360,6 +417,30 @@ sniff_app_proto(const __u8 *buf, __u32 peek_len, __u8 l4_proto) {
       if ((w2 == 0x00030000 && w > 7 && w < 0x01000000) ||
           w2 == 0x04D2162F || w2 == 0x04D2162E) {
         return APP_PROTO_POSTGRES;
+      }
+
+      // OPC UA binary: message type + chunk type ('F' final; MSG may also
+      // be 'C'ontinued / 'A'borted) + LE u32 chunk size in [8, 16 MiB).
+      __u32 t3 = w >> 8;
+      __u32 sz = (__u32)b4 | ((__u32)buf[5] << 8) | ((__u32)buf[6] << 16);
+      if (buf[7] == 0 && sz >= 8 &&
+          (((t3 == 0x48454C || t3 == 0x41434B || t3 == 0x4F504E ||
+             t3 == 0x434C4F || t3 == 0x455252 || t3 == 0x524845) &&
+            buf[3] == 'F') || // HEL ACK OPN CLO ERR RHE
+           (t3 == 0x4D5347 && // MSG
+            (buf[3] == 'F' || buf[3] == 'C' || buf[3] == 'A')))) {
+        return APP_PROTO_OPCUA;
+      }
+
+      // IEC 60870-5-104 I-frame: start 0x68, APDU length 10..253, I-format
+      // control (bit 0 of octets 1 and 3 clear), a defined ASDU type, a
+      // non-zero object count and cause of transmission 1..47. U/S frames
+      // are 6 bytes, under the short peek, so only I-frames are seen.
+      if (peek_len >= L7_PEEK_LEN && buf[0] == 0x68 && buf[1] >= 10 &&
+          buf[1] <= 253 && !(buf[2] & 1) && !(b4 & 1) &&
+          iec104_type_ok(buf[6]) && (buf[7] & 0x7F) && (buf[8] & 0x3F) >= 1 &&
+          (buf[8] & 0x3F) <= 47) {
+        return APP_PROTO_IEC104;
       }
 
       // MQTT CONNECT: 0x10 + rem-len<128 + name "MQTT" (v3.1.1/5.0) or "MQIsdp" (v3.1).
@@ -651,6 +732,14 @@ skb_record_srtt(struct __sk_buff *skb, const statkey *key) {
 
   struct bpf_sock *sk = skb->sk;
   if (!sk) {
+    return;
+  }
+
+  // The per-netns TCP control socket, which sends RSTs and TIME_WAIT ACKs
+  // for other connections, is a full IPPROTO_TCP sock that bpf_tcp_sock
+  // accepts, but SOCK_RAW: its srtt is junk shared by every flow it touches.
+  sk = bpf_sk_fullsock(sk);
+  if (!sk || sk->type != SOCK_STREAM) {
     return;
   }
 
@@ -1160,6 +1249,25 @@ process_l3(pkt_ctx *pc, void *l3, void *data_end, __u16 proto_host,
   return process_ip6(pc, (struct ipv6hdr *)l3, data_end, key) == OK;
 }
 
+// l2_key keys a non-IP frame (LLDP, STP, PROFINET, MPLS, PPPoE, LACP, …) as
+// a PROTO_L2_FAKE row, so it is counted rather than silently skipped.
+static inline __attribute__((always_inline)) void
+l2_key(const struct ethhdr *eth, void *l3, void *data_end, __u16 h_proto,
+       statkey *key) {
+  __builtin_memset(key, 0, sizeof(*key));
+  __builtin_memcpy(&key->srcip, eth->h_source, sizeof(eth->h_source));
+  __builtin_memcpy(&key->dstip, eth->h_dest, sizeof(eth->h_dest));
+  key->proto = PROTO_L2_FAKE;
+  if (h_proto >= ETH_P_802_3_MIN) {
+    key->src_port = h_proto;
+    return;
+  }
+  key->src_port = ETH_P_802_2;
+  if (l3 + 1 <= data_end) {
+    key->dst_port = *(__u8 *)l3; // LLC DSAP
+  }
+}
+
 static inline __attribute__((always_inline)) void
 process_eth(pkt_ctx *pc, void *data_end, __u64 pkt_len, __u8 dir) {
   void *data = pc->data;
@@ -1185,17 +1293,22 @@ process_eth(pkt_ctx *pc, void *data_end, __u64 pkt_len, __u8 dir) {
     l3 += 4;
   }
 
-  // ARP is L2-only; parse_arp zeroes the key itself.
-  if (arp_enabled && h_proto == ETH_P_ARP) {
-    statkey key;
-    if (parse_arp(l3, data_end, &key)) {
-      key.dir = dir;
-      update_val(&key, pkt_len);
+  statkey key;
+
+  // Non-IP: ARP gets its own row (parse_arp zeroes the key itself), the
+  // rest, and malformed ARP, an L2 row. --no-arp skips ARP altogether.
+  if (h_proto != ETH_P_IP && h_proto != ETH_P_IPV6) {
+    if (h_proto == ETH_P_ARP && !arp_enabled) {
+      return;
     }
+    if (h_proto != ETH_P_ARP || !parse_arp(l3, data_end, &key)) {
+      l2_key(eth, l3, data_end, h_proto, &key);
+    }
+    key.dir = dir;
+    update_val(&key, pkt_len);
     return;
   }
 
-  statkey key;
   if (!process_l3(pc, l3, data_end, h_proto, &key)) {
     return;
   }

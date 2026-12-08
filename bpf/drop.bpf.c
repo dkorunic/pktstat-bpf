@@ -16,8 +16,9 @@
 
 // drop_parse fills key from a kernel skb about to be dropped: addresses,
 // protocol, and TCP/UDP ports or ICMP type/code. Anything it cannot place
-// (no L3 header yet, non-IP, truncated linear data) is still counted, under
-// the fields it did fill — a drop is never skipped for being unparseable.
+// (no L3 header yet, non-IP, truncated linear data) is still counted, as an
+// L2 row or under the fields it did fill — a drop is never skipped for being
+// unparseable.
 // IPv6 extension headers are not walked: such drops show the extension
 // header as the protocol.
 static __attribute__((noinline)) __u8 drop_parse(struct sk_buff *skb,
@@ -29,8 +30,12 @@ static __attribute__((noinline)) __u8 drop_parse(struct sk_buff *skb,
   __u32 l4;
   __u8 ip_proto;
 
+  // Until an IP header is read the row is L2, keyed by EtherType: a drop
+  // before the network header was set, a non-IP frame, or truncated IP.
+  key->proto = PROTO_L2_FAKE;
+  key->src_port = proto;
   if (nh == (__u16)~0U) {
-    return 0; // dropped before the network header was set
+    return 0;
   }
 
   switch (proto) {
@@ -45,6 +50,7 @@ static __attribute__((noinline)) __u8 drop_parse(struct sk_buff *skb,
     if (ihl < 5) {
       return 0;
     }
+    key->src_port = 0;
     MAP_V4_IN_V6(key->srcip, ih.saddr);
     MAP_V4_IN_V6(key->dstip, ih.daddr);
     ip_proto = ih.protocol;
@@ -61,6 +67,7 @@ static __attribute__((noinline)) __u8 drop_parse(struct sk_buff *skb,
         bpf_probe_read_kernel(&ih, sizeof(ih), head + nh) != 0) {
       return 0;
     }
+    key->src_port = 0;
     key->srcip = ih.saddr;
     key->dstip = ih.daddr;
     ip_proto = ih.nexthdr;
@@ -70,6 +77,7 @@ static __attribute__((noinline)) __u8 drop_parse(struct sk_buff *skb,
   }
   case ETH_P_ARP:
     key->proto = PROTO_ARP_FAKE;
+    key->src_port = 0;
     return 0;
   default:
     return 0;

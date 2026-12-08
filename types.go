@@ -31,6 +31,11 @@ type statEntry struct {
 	Dir      string     `json:"dir,omitempty"`
 	Reason   string     `json:"dropReason,omitempty"` // --drops only
 
+	// MACs of an L2 (non-IP) row, whose SrcIP/DstIP stay unset. Empty in
+	// --drops, which has no MAC header to read.
+	SrcMAC string `json:"srcMac,omitempty"`
+	DstMAC string `json:"dstMac,omitempty"`
+
 	// NetnsName is the /run/netns name of Netns, when it has one.
 	NetnsName string `json:"netnsName,omitempty"`
 
