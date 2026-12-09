@@ -568,11 +568,12 @@ struct {
 
 // hello_cont_note starts following a ClientHello whose record (length in
 // buf[3..4]) runs past this packet's plen payload bytes. Not when the first
-// piece itself overran TLS_HELLO_MAX: what follows would not join it.
+// piece reached TLS_HELLO_MAX: it is sent capped there, so userspace cannot
+// tell it from a longer one and does not hold it (helloBuf.start).
 static inline __attribute__((always_inline)) void
 hello_cont_note(const flowkey *fk, const __u8 *buf, __u32 plen, __u32 seq) {
   if (!resolve_enabled || buf[5] != TLS_HS_CLIENT_HELLO ||
-      plen > TLS_HELLO_MAX) {
+      plen >= TLS_HELLO_MAX) {
     return;
   }
   __u32 rec = 5 + (((__u32)buf[3] << 8) | buf[4]);

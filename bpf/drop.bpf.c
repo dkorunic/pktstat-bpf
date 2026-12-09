@@ -19,8 +19,6 @@
 // (no L3 header yet, non-IP, truncated linear data) is still counted, as an
 // L2 row or under the fields it did fill — a drop is never skipped for being
 // unparseable.
-// IPv6 extension headers are not walked: such drops show the extension
-// header as the protocol.
 static __attribute__((noinline)) __u8 drop_parse(struct sk_buff *skb,
                                                  statkey *key) {
   unsigned char *head = (unsigned char *)BPF_CORE_READ(skb, head);

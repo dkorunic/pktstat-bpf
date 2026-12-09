@@ -635,12 +635,15 @@ func runInterval(ctx context.Context, pktCount, l7Map, totalCount *ebpf.Map, sta
 				warnUnattributed(total.Bytes, m)
 			}
 
-			m = filterRows(flowDeltas(m, &prevFlows, dur, partial), flowFilter)
-			bitrateSort(m)
+			m = flowDeltas(m, &prevFlows, dur, partial)
 
 			// On the interval's rows only, so an old scan is not re-reported
 			// every tick; flags are cumulative, which is what isHalfOpen needs.
+			// Before the filter, as in readFlows and the TUI.
 			warnHalfOpen(m)
+
+			m = filterRows(m, flowFilter)
+			bitrateSort(m)
 
 			for i := range m {
 				m[i].Time = now

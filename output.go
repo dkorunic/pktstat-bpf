@@ -1029,6 +1029,11 @@ func parseFlowFilter(hosts, ports, protos string, netns []uint32) (*flowFilterSp
 		}
 
 		f.protos[name] = num
+
+		// Retransmits are part of their TCP connection, as in portKey.
+		if num == protoTCPNum {
+			f.protos[protoRetx] = protoTCPRetx
+		}
 	}
 
 	if f.prefixes == nil && f.ports == nil && f.protos == nil && f.netns == nil {

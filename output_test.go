@@ -1629,6 +1629,23 @@ func TestFlowFilterBPFBitmaps(t *testing.T) {
 	}
 }
 
+func TestFlowFilterTCPIncludesRetx(t *testing.T) {
+	t.Parallel()
+
+	f, err := parseFlowFilter("", "", "tcp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !f.match(statEntry{Proto: protoRetx}) || f.match(statEntry{Proto: protoUDP}) {
+		t.Error("--proto tcp must keep TCP-RETX rows and drop UDP")
+	}
+
+	if p := f.bpfProtos(); p[0] != 1<<protoTCPNum || p[3] != 1<<(protoTCPRetx-192) {
+		t.Errorf("proto bitmap = %#x", p)
+	}
+}
+
 func TestContainerKeys(t *testing.T) {
 	t.Parallel()
 

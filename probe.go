@@ -490,7 +490,7 @@ func startRetransmits(prog *ebpf.Program, links []link.Link) []link.Link {
 }
 
 func startNAT() ([]link.Link, func()) {
-	if !*trackNAT {
+	if !*trackNAT || aggregateTotalsOnly() { // a bare total has no rows to annotate
 		return nil, func() {}
 	}
 

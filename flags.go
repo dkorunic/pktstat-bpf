@@ -144,10 +144,7 @@ func parseFlags() {
 		fatalFlagf("invalid --max-entries %d: must be at most %d", *maxEntries, uint64(math.MaxUint32))
 	}
 
-	// time.NewTicker panics on a non-positive interval.
-	if *enableTUI && *refresh <= 0 {
-		fatalFlagf("invalid --refresh %v: must be positive", *refresh)
-	}
+	validateDurations()
 
 	switch *xdpMode {
 	case "", "auto", "best":
@@ -246,6 +243,19 @@ func parseFlags() {
 
 	resolving = *resolveFlag && !aggregateTotalsOnly()
 	tlsInfoOn = *tlsFlag && !aggregateTotalsOnly()
+}
+
+// validateDurations rejects durations that would silently mean something
+// else: a negative --timeout or --interval acts as 0 (run until interrupted,
+// no interval reports), and time.NewTicker panics on a non-positive --refresh.
+func validateDurations() {
+	if *timeout < 0 || *interval < 0 {
+		fatalFlagf("invalid --timeout %v / --interval %v: must not be negative", *timeout, *interval)
+	}
+
+	if *enableTUI && *refresh <= 0 {
+		fatalFlagf("invalid --refresh %v: must be positive", *refresh)
+	}
 }
 
 // validateModeFlags rejects filters the selected capture mode cannot apply
