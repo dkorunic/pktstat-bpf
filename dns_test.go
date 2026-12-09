@@ -188,3 +188,83 @@ func FuzzDNSAnswers(f *testing.F) {
 	f.Add(dnsResponse)
 	f.Fuzz(func(_ *testing.T, msg []byte) { dnsAnswers(msg) })
 }
+
+// paddedHello builds a ClientHello whose SNI follows pad bytes of a padding
+// extension, as a shuffled post-quantum hello can put it past one segment.
+func paddedHello(sni string, pad int) []byte {
+	ext := binary.BigEndian.AppendUint16(nil, 21)         // padding
+	ext = binary.BigEndian.AppendUint16(ext, uint16(pad)) //nolint:gosec // test sizes
+	ext = append(ext, make([]byte, pad)...)
+
+	name := binary.BigEndian.AppendUint16([]byte{tlsSNIHostName}, uint16(len(sni))) //nolint:gosec // test sizes
+	name = append(name, sni...)
+	list := binary.BigEndian.AppendUint16(nil, uint16(len(name))) //nolint:gosec // test sizes
+	ext = binary.BigEndian.AppendUint16(ext, tlsExtSNI)
+	ext = binary.BigEndian.AppendUint16(ext, uint16(len(list)+len(name))) //nolint:gosec // test sizes
+	ext = append(append(ext, list...), name...)
+
+	body := append([]byte{3, 3}, make([]byte, 32)...)            // legacy_version, random
+	body = append(body, 0, 0, 2, 0x13, 0x01, 1, 0)               // no session id, one suite, null compression
+	body = binary.BigEndian.AppendUint16(body, uint16(len(ext))) //nolint:gosec // test sizes
+	body = append(body, ext...)
+
+	hs := append([]byte{tlsClientHello, 0}, binary.BigEndian.AppendUint16(nil, uint16(len(body)))...)           //nolint:gosec // test sizes
+	rec := append([]byte{tlsHandshake, 3, 1}, binary.BigEndian.AppendUint16(nil, uint16(len(hs)+len(body)))...) //nolint:gosec // test sizes
+
+	return append(append(rec, hs...), body...)
+}
+
+// tlsEvent wraps msg as a dns_event of kind for the flow to server.
+func tlsEvent(kind uint8, server netip.Addr, msg []byte) []byte {
+	raw := make([]byte, dnsEventMeta+len(msg))
+	copy(raw[dnsEventMeta:], msg)
+	binary.NativeEndian.PutUint16(raw[4:], uint16(len(msg))) //nolint:gosec // test record
+	raw[6] = kind
+	copy(raw[24:], netip.AddrFrom16(server.As16()).AsSlice())
+	binary.NativeEndian.PutUint16(raw[42:], 443)
+	raw[44] = protoTCPNum
+
+	return raw
+}
+
+// A hello split across segments is named once the piece holding its SNI
+// arrives, whichever piece that is.
+func TestLearnNameTLSContinued(t *testing.T) { //nolint:paralleltest // uses the package-level hostNames, helloParts
+	hello := paddedHello("late.example.test", 1500)
+	if tlsSNI(hello[:1448]) != "" || tlsSNI(hello) != "late.example.test" {
+		t.Fatal("test hello: SNI not past the first segment")
+	}
+
+	for i, cuts := range [][]int{{1448}, {536, 1072, 1400}, {1448, len(hello)}} {
+		server := netip.AddrFrom4([4]byte{198, 51, 100, byte(10 + i)})
+		learnName(tlsEvent(nameEvTLS, server, hello[:cuts[0]]))
+
+		if got := hostNames.get(server); got != "" {
+			t.Fatalf("cuts %v: named %q from the first piece", cuts, got)
+		}
+
+		for j, c := range cuts {
+			end := len(hello)
+			if j+1 < len(cuts) {
+				end = cuts[j+1]
+			}
+
+			learnName(tlsEvent(nameEvTLSCont, server, hello[c:end]))
+		}
+
+		if got := hostNames.get(server); got != "late.example.test" {
+			t.Errorf("cuts %v: learned %q", cuts, got)
+		}
+	}
+
+	if len(helloParts.m) != 0 {
+		t.Errorf("%d hellos still held", len(helloParts.m))
+	}
+
+	// A continuation whose first piece never came is ignored.
+	learnName(tlsEvent(nameEvTLSCont, netip.MustParseAddr("198.51.100.99"), hello[1448:]))
+
+	if got := hostNames.get(netip.MustParseAddr("198.51.100.99")); got != "" {
+		t.Errorf("orphan continuation named %q", got)
+	}
+}

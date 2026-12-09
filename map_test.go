@@ -596,12 +596,16 @@ func TestConnFailJoinAndOrphanRows(t *testing.T) { //nolint:paralleltest // sets
 	}
 }
 
-func TestFlowRole(t *testing.T) { //nolint:paralleltest // sets the package-level roleSnap
+func TestFlowRole(t *testing.T) { //nolint:paralleltest // sets the package-level roleSnap and localPortRange
 	local, remote := netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("198.51.100.1")
 
-	saved := roleSnap.m
+	saved, savedRange := roleSnap.m, localPortRange
 
-	t.Cleanup(func() { roleSnap.m = saved })
+	t.Cleanup(func() { roleSnap.m, localPortRange = saved, savedRange })
+
+	// The kernel default, not this host's: where ip_local_port_range is
+	// 1024-65535 every port below is ephemeral and the cases are moot.
+	localPortRange = func() (uint16, uint16) { return 32768, 60999 }
 
 	// Handshake roles, keyed local → remote; ports chosen to contradict
 	// the heuristic, so a hit is visibly preferred over it.

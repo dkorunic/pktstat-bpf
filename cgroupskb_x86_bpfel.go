@@ -114,6 +114,12 @@ type cgroupSkbFragports struct {
 	DstPort uint16
 }
 
+type cgroupSkbHellocont struct {
+	_         structs.HostLayout
+	NextSeq   uint32
+	Remaining uint32
+}
+
 type cgroupSkbSockinfo struct {
 	_        structs.HostLayout
 	Comm     [16]uint8
@@ -202,6 +208,7 @@ const (
 	cgroupSkbMapFlowRtt            = "flow_rtt"
 	cgroupSkbMapFlowTunnel         = "flow_tunnel"
 	cgroupSkbMapFragPorts          = "frag_ports"
+	cgroupSkbMapHelloCont          = "hello_cont"
 	cgroupSkbMapPktCount           = "pkt_count"
 	cgroupSkbMapSockInfo           = "sock_info"
 	cgroupSkbMapTotalCount         = "total_count"
@@ -292,6 +299,7 @@ type cgroupSkbMapSpecs struct {
 	FlowRtt       *ebpf.MapSpec `ebpf:"flow_rtt"`
 	FlowTunnel    *ebpf.MapSpec `ebpf:"flow_tunnel"`
 	FragPorts     *ebpf.MapSpec `ebpf:"frag_ports"`
+	HelloCont     *ebpf.MapSpec `ebpf:"hello_cont"`
 	PktCount      *ebpf.MapSpec `ebpf:"pkt_count"`
 	SockInfo      *ebpf.MapSpec `ebpf:"sock_info"`
 	TotalCount    *ebpf.MapSpec `ebpf:"total_count"`
@@ -352,6 +360,7 @@ type cgroupSkbMaps struct {
 	FlowRtt       *ebpf.Map `ebpf:"flow_rtt"`
 	FlowTunnel    *ebpf.Map `ebpf:"flow_tunnel"`
 	FragPorts     *ebpf.Map `ebpf:"frag_ports"`
+	HelloCont     *ebpf.Map `ebpf:"hello_cont"`
 	PktCount      *ebpf.Map `ebpf:"pkt_count"`
 	SockInfo      *ebpf.Map `ebpf:"sock_info"`
 	TotalCount    *ebpf.Map `ebpf:"total_count"`
@@ -369,6 +378,7 @@ func (m *cgroupSkbMaps) Close() error {
 		m.FlowRtt,
 		m.FlowTunnel,
 		m.FragPorts,
+		m.HelloCont,
 		m.PktCount,
 		m.SockInfo,
 		m.TotalCount,

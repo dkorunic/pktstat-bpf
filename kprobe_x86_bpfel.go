@@ -122,6 +122,12 @@ type kprobeFragports struct {
 	DstPort uint16
 }
 
+type kprobeHellocont struct {
+	_         structs.HostLayout
+	NextSeq   uint32
+	Remaining uint32
+}
+
 type kprobeStatkey struct {
 	_     structs.HostLayout
 	Srcip struct {
@@ -206,6 +212,7 @@ const (
 	kprobeMapFlowRtt           = "flow_rtt"
 	kprobeMapFlowTunnel        = "flow_tunnel"
 	kprobeMapFragPorts         = "frag_ports"
+	kprobeMapHelloCont         = "hello_cont"
 	kprobeMapPktCount          = "pkt_count"
 	kprobeMapTcpRcvSeq         = "tcp_rcv_seq"
 	kprobeMapTcpSendInflight   = "tcp_send_inflight"
@@ -325,6 +332,7 @@ type kprobeMapSpecs struct {
 	FlowRtt         *ebpf.MapSpec `ebpf:"flow_rtt"`
 	FlowTunnel      *ebpf.MapSpec `ebpf:"flow_tunnel"`
 	FragPorts       *ebpf.MapSpec `ebpf:"frag_ports"`
+	HelloCont       *ebpf.MapSpec `ebpf:"hello_cont"`
 	PktCount        *ebpf.MapSpec `ebpf:"pkt_count"`
 	TcpRcvSeq       *ebpf.MapSpec `ebpf:"tcp_rcv_seq"`
 	TcpSendInflight *ebpf.MapSpec `ebpf:"tcp_send_inflight"`
@@ -388,6 +396,7 @@ type kprobeMaps struct {
 	FlowRtt         *ebpf.Map `ebpf:"flow_rtt"`
 	FlowTunnel      *ebpf.Map `ebpf:"flow_tunnel"`
 	FragPorts       *ebpf.Map `ebpf:"frag_ports"`
+	HelloCont       *ebpf.Map `ebpf:"hello_cont"`
 	PktCount        *ebpf.Map `ebpf:"pkt_count"`
 	TcpRcvSeq       *ebpf.Map `ebpf:"tcp_rcv_seq"`
 	TcpSendInflight *ebpf.Map `ebpf:"tcp_send_inflight"`
@@ -410,6 +419,7 @@ func (m *kprobeMaps) Close() error {
 		m.FlowRtt,
 		m.FlowTunnel,
 		m.FragPorts,
+		m.HelloCont,
 		m.PktCount,
 		m.TcpRcvSeq,
 		m.TcpSendInflight,

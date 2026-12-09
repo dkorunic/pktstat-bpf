@@ -548,6 +548,41 @@ struct {
 _Static_assert((TLS_HELLO_MAX & (TLS_HELLO_MAX - 1)) == 0,
                "copy_len_bound masks with TLS_HELLO_MAX - 1");
 
+// hello_cont: flows whose ClientHello did not fit in the packet that
+// carried its first byte, as the TCP sequence number the rest resumes at and
+// how much of the record is still to come. XDP (and TC/cgroup without GRO)
+// see a ~1.8 KB post-quantum hello as two segments, and clients that shuffle
+// extensions put the SNI in the second about half the time. Packet modes
+// only: KProbes sees the whole hello in the sender's buffer.
+typedef struct hellocont_t {
+  __u32 next_seq;
+  __u32 remaining;
+} hellocont;
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, HELLO_CONT_ENTRIES);
+  __type(key, flowkey);
+  __type(value, hellocont);
+} hello_cont SEC(".maps");
+
+// hello_cont_note starts following a ClientHello whose record (length in
+// buf[3..4]) runs past this packet's plen payload bytes. Not when the first
+// piece itself overran TLS_HELLO_MAX: what follows would not join it.
+static inline __attribute__((always_inline)) void
+hello_cont_note(const flowkey *fk, const __u8 *buf, __u32 plen, __u32 seq) {
+  if (!resolve_enabled || buf[5] != TLS_HS_CLIENT_HELLO ||
+      plen > TLS_HELLO_MAX) {
+    return;
+  }
+  __u32 rec = 5 + (((__u32)buf[3] << 8) | buf[4]);
+  if (rec <= plen || rec > TLS_RECORD_MAX) {
+    return;
+  }
+  hellocont hc = {.next_seq = seq + plen, .remaining = rec - plen};
+  bpf_map_update_elem(&hello_cont, fk, &hc, BPF_ANY);
+}
+
 // copy_len_bound restates a length already clamped below TLS_HELLO_MAX as
 // a mask, the one bound every verifier tracks: 5.4-5.8 lose the clamp's
 // compare and then reject the dns_copy read as unbounded. The barrier keeps
@@ -769,7 +804,7 @@ skb_record_srtt(struct __sk_buff *skb, const statkey *key) {
 // those pointers are passed as arguments to a noinline sub-program.
 static inline __attribute__((always_inline)) void
 detect_and_cache_l7(const pkt_ctx *pc, void *transport, void *data_end,
-                    __u8 l4_proto, __u32 l4_hdr_len, __u32 l4_len,
+                    __u8 l4_proto, __u32 l4_hdr_len, __u32 l4_len, __u32 seq,
                     const statkey *key) {
   if (l4_len < l4_hdr_len + L7_SHORT_PEEK_LEN) {
     return;
@@ -803,6 +838,7 @@ detect_and_cache_l7(const pkt_ctx *pc, void *transport, void *data_end,
     // The hello goes out with the packet itself (perf ctx-length flag), as
     // DNS answers do, tagged with the flow it was seen on.
     __u32 len = l4_len - l4_hdr_len;
+    hello_cont_note(&fk, buf, len, seq);
     if (len > TLS_HELLO_MAX) {
       len = TLS_HELLO_MAX;
     }
@@ -1266,6 +1302,52 @@ store:
   bpf_map_update_elem(&flow_tunnel, &s->fk, ti, BPF_NOEXIST);
 }
 
+// hello_cont_emit sends the next segment of a ClientHello hello_cont is
+// following, when this TCP packet is the one it waits for. The flowkey is
+// built in tunnel_scratch (TCP never reaches tunnel_note), not on the stack.
+// ponytail: an out-of-order or retransmitted segment does not match, so the
+// hello stays unnamed until the LRU drops the entry; reassembly if that bites.
+static inline __attribute__((always_inline)) void
+hello_cont_emit(const pkt_ctx *pc, void *transport, __u32 hdr_len,
+                __u32 l4_len, __u32 seq, const statkey *key) {
+  // Redundant with the callers' guard, but measured: without it TC needs
+  // 667k verifier insns instead of 395k with --resolve off. Pruning is
+  // that sensitive to code shape here; re-measure before touching it.
+  if (!resolve_enabled) {
+    return;
+  }
+  barrier_var(hdr_len);
+  hdr_len &= 0x3f;
+  if (l4_len <= hdr_len) {
+    return; // no payload: an ACK
+  }
+  __u32 zero = 0;
+  tunnel_scratch_t *s = bpf_map_lookup_elem(&tunnel_scratch, &zero);
+  if (!s) {
+    return;
+  }
+  flowkey_of(key, &s->fk);
+  hellocont *hc = bpf_map_lookup_elem(&hello_cont, &s->fk);
+  if (!hc || hc->next_seq != seq) {
+    return;
+  }
+
+  __u32 len = l4_len - hdr_len;
+  if (len >= hc->remaining || len > TLS_HELLO_MAX) {
+    bpf_map_delete_elem(&hello_cont, &s->fk); // done, or too big to join on
+  } else {
+    hc->next_seq += len;
+    hc->remaining -= len;
+  }
+  if (len > TLS_HELLO_MAX) {
+    len = TLS_HELLO_MAX;
+  }
+  // Offset as packet-pointer difference plus a scalar: transport + hdr_len
+  // is pointer math on a value 5.4-5.8 lose the bounds of across the calls.
+  emit_name_event(pc, (__u32)(transport - pc->data) + hdr_len, len,
+                  NAME_EV_TLS_CONT, &s->fk);
+}
+
 static inline __attribute__((always_inline)) int
 process_ip4(pkt_ctx *pc, struct iphdr *ip4, void *data_end,
             statkey *key) {
@@ -1316,8 +1398,16 @@ process_ip4(pkt_ctx *pc, struct iphdr *ip4, void *data_end,
     // doff is the TCP data offset in 32-bit words; <5 is malformed.
     __u8 doff = tcp->doff;
     if (likely(doff >= 5)) {
+      // One block on the const: a bare call (early-returning inside) cost
+      // TC 60% more verifier work with --resolve off (399k -> 640k insns on
+      // 6.12), which tipped 4.18-5.8 past their limits.
+      __u32 seq = 0;
+      if (resolve_enabled) {
+        seq = bpf_ntohl(tcp->seq);
+        hello_cont_emit(pc, transport, (__u32)doff * 4, l4_len, seq, key);
+      }
       detect_and_cache_l7(pc, transport, data_end, IPPROTO_TCP,
-                          (__u32)doff * 4, l4_len, key);
+                          (__u32)doff * 4, l4_len, seq, key);
     }
     break;
   }
@@ -1329,7 +1419,7 @@ process_ip4(pkt_ctx *pc, struct iphdr *ip4, void *data_end,
     key->src_port = bpf_ntohs(udp->source);
     key->dst_port = bpf_ntohs(udp->dest);
     detect_and_cache_l7(pc, transport, data_end, IPPROTO_UDP,
-                        (__u32)sizeof(*udp), l4_len, key);
+                        (__u32)sizeof(*udp), l4_len, 0, key);
     dns_peek(pc, transport, data_end, l4_len, key);
     tunnel_note(pc, transport, data_end, key);
     break;
@@ -1437,8 +1527,16 @@ process_ip6(pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
 
     __u8 doff = tcp->doff;
     if (likely(doff >= 5)) {
+      // One block on the const: a bare call (early-returning inside) cost
+      // TC 60% more verifier work with --resolve off (399k -> 640k insns on
+      // 6.12), which tipped 4.18-5.8 past their limits.
+      __u32 seq = 0;
+      if (resolve_enabled) {
+        seq = bpf_ntohl(tcp->seq);
+        hello_cont_emit(pc, transport, (__u32)doff * 4, l4_len, seq, key);
+      }
       detect_and_cache_l7(pc, transport, data_end, IPPROTO_TCP,
-                          (__u32)doff * 4, l4_len, key);
+                          (__u32)doff * 4, l4_len, seq, key);
     }
     break;
   }
@@ -1450,7 +1548,7 @@ process_ip6(pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
     key->src_port = bpf_ntohs(udp->source);
     key->dst_port = bpf_ntohs(udp->dest);
     detect_and_cache_l7(pc, transport, data_end, IPPROTO_UDP,
-                        (__u32)sizeof(*udp), l4_len, key);
+                        (__u32)sizeof(*udp), l4_len, 0, key);
     dns_peek(pc, transport, data_end, l4_len, key);
     tunnel_note(pc, transport, data_end, key);
     break;

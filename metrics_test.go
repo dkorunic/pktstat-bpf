@@ -126,3 +126,40 @@ func TestFormatNamesLost(t *testing.T) { //nolint:paralleltest // sets the packa
 		t.Errorf("got %q", got)
 	}
 }
+
+// An evicted flow must not take its bytes out of a group counter: a drop
+// reads as a counter reset in Prometheus. A group whose flows are all gone
+// is dropped; one reappearing later starts a new series.
+func TestGroupTotalsMonotonic(t *testing.T) {
+	t.Parallel()
+
+	g := groupTotals{prev: map[flowID]flowCounters{}, total: map[string]*aggEntry{}}
+	byComm := func(e statEntry) string { return e.Comm }
+	row := func(comm string, port uint16, bytes uint64) statEntry {
+		return statEntry{Comm: comm, Proto: protoTCP, SrcPort: port, Bytes: bytes, Packets: 1 + bytes/100}
+	}
+	check := func(got []aggEntry, want map[string][2]uint64) {
+		t.Helper()
+
+		if len(got) != len(want) {
+			t.Fatalf("groups %+v, want %v", got, want)
+		}
+
+		for _, e := range got {
+			if w := want[e.Key]; e.Bytes != w[0] || *e.Flows != w[1] {
+				t.Errorf("%s: bytes %d flows %d, want %v", e.Key, e.Bytes, *e.Flows, w)
+			}
+		}
+	}
+
+	check(g.update([]statEntry{row("curl", 1, 1000), row("curl", 2, 500), row("ssh", 3, 200)}, byComm, false),
+		map[string][2]uint64{"curl": {1500, 2}, "ssh": {200, 1}})
+
+	// Flow 2 evicted, flow 1 grew, ssh gone: curl keeps flow 2's 500 bytes.
+	check(g.update([]statEntry{row("curl", 1, 1300)}, byComm, false),
+		map[string][2]uint64{"curl": {1800, 1}})
+
+	// Flow 1 evicted and recreated (its counter went down): all of it is new.
+	check(g.update([]statEntry{row("curl", 1, 100), row("ssh", 3, 50)}, byComm, false),
+		map[string][2]uint64{"curl": {1900, 1}, "ssh": {50, 1}})
+}

@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,9 +37,11 @@ const (
 	dnsPtrLen     = 2
 	dnsPtrMask    = 0x3FFF // offset bits of a compression pointer
 	hostCacheMax  = 1 << 16
-	dnsEventMeta  = 48 // dns_event: off u32, len u16, kind u8, pad, flowkey (40)
-	nameEvDNS     = 0  // NAME_EV_DNS
-	nameEvTLS     = 1  // NAME_EV_TLS
+	dnsEventMeta  = 48   // dns_event: off u32, len u16, kind u8, pad, flowkey (40)
+	nameEvDNS     = 0    // NAME_EV_DNS
+	nameEvTLS     = 1    // NAME_EV_TLS
+	nameEvTLSCont = 2    // NAME_EV_TLS_CONT: the next segment of a cut-short hello
+	helloPartsMax = 1024 // HELLO_CONT_ENTRIES: hellos the kernel follows at once
 	dnsReadBackof = 10 * time.Millisecond
 )
 
@@ -336,12 +339,91 @@ func learnName(raw []byte) {
 			return
 		}
 
-		// A ClientHello names the server it was sent to.
-		addr := bytesToAddr(fk.Dstip.In6U.U6Addr8)
-		if name := tlsSNI(msg); name != "" && addr.IsValid() && !addr.IsUnspecified() {
-			hostNames.put(name, []netip.Addr{addr})
+		if !learnSNI(fk, msg) {
+			helloParts.start(fk, msg)
+		}
+	case nameEvTLSCont:
+		if hello, ok := helloParts.add(fk, msg); ok && (learnSNI(fk, hello) || len(hello) >= tlsRecordLen(hello)) {
+			helloParts.drop(fk)
 		}
 	}
+}
+
+// learnSNI names the server a ClientHello was sent to (fk.dstip) after its
+// SNI, reporting whether the hello had one in reach.
+func learnSNI(fk tcFlowkey, hello []byte) bool {
+	name := tlsSNI(hello)
+	if name == "" {
+		return false
+	}
+
+	if addr := bytesToAddr(fk.Dstip.In6U.U6Addr8); addr.IsValid() && !addr.IsUnspecified() {
+		hostNames.put(name, []netip.Addr{addr})
+	}
+
+	return true
+}
+
+// tlsRecordLen is the full length of the TLS record rec starts, 0 when rec
+// is too short to say.
+func tlsRecordLen(rec []byte) int {
+	if len(rec) < tlsRecordHdr {
+		return 0
+	}
+
+	return tlsRecordHdr + int(binary.BigEndian.Uint16(rec[3:]))
+}
+
+// helloBuf holds ClientHellos cut short at a segment boundary, by flow,
+// until the kernel sends the rest (NAME_EV_TLS_CONT, see hello_cont in
+// bpf/counter_common.h): with a post-quantum key share and shuffled
+// extensions the SNI is often past the first segment.
+type helloBuf struct {
+	m  map[tcFlowkey][]byte
+	mu sync.Mutex
+}
+
+var helloParts = helloBuf{m: make(map[tcFlowkey][]byte)}
+
+// start keeps the first piece of a hello whose record runs past it.
+func (h *helloBuf) start(fk tcFlowkey, part []byte) {
+	if len(part) <= tlsRecordHdr || part[tlsRecordHdr] != tlsClientHello || tlsRecordLen(part) <= len(part) {
+		return
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	// ponytail: wholesale reset at the cap; the kernel follows no more at once.
+	if len(h.m) >= helloPartsMax {
+		clear(h.m)
+	}
+
+	h.m[fk] = slices.Clone(part)
+}
+
+// add appends the next piece to fk's hello, returning the hello so far;
+// false when none is being held (its first piece was lost).
+func (h *helloBuf) add(fk tcFlowkey, part []byte) ([]byte, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	b, ok := h.m[fk]
+	if !ok {
+		return nil, false
+	}
+
+	b = append(b, part...)
+	h.m[fk] = b
+
+	return b, true
+}
+
+func (h *helloBuf) drop(fk tcFlowkey) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	delete(h.m, fk)
 }
 
 // startResolver feeds the DNS answers on m into hostNames until the

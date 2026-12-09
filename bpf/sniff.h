@@ -25,7 +25,11 @@ static const __u16 dnp3_crc_nib[16] = {
 // no paths.
 static inline __attribute__((always_inline)) __u16 dnp3_crc(const __u8 *buf) {
   __u16 crc = 0;
+// clang-only, and internal/sniffc builds this header with -Werror under
+// whatever cc the host has: gcc rejects an unknown pragma.
+#ifdef __clang__
 #pragma unroll
+#endif
   for (int i = 0; i < 8; i++) {
     crc ^= buf[i];
     crc = (crc >> 4) ^ dnp3_crc_nib[crc & 0xF];

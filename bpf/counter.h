@@ -120,9 +120,14 @@
 // --resolve: DNS messages are copied to userspace up to this many bytes.
 #define DNS_MSG_MAX 512
 // --resolve: a TLS ClientHello is copied up to this many bytes, for its SNI.
-// A post-quantum key share pushes a hello past one segment, so a SNI after
-// it (extension order is randomised by some clients) can fall past the cut.
+// A post-quantum key share pushes a hello past one segment, and some clients
+// randomise extension order, so the SNI can be in a later segment: packet
+// modes then send those too (hello_cont), as NAME_EV_TLS_CONT events.
 #define TLS_HELLO_MAX 2048
+// The largest ClientHello record followed across segments (TLS caps a record
+// at 16 KiB plus its 5-byte header).
+#define TLS_RECORD_MAX (16384 + 5)
+#define HELLO_CONT_ENTRIES 1024
 #define TLS_HS_CLIENT_HELLO 1
 #define TLS_HS_SERVER_HELLO 2
 
@@ -133,6 +138,7 @@
 // dns_event.kind: what the copied bytes are.
 #define NAME_EV_DNS 0 // a DNS response message
 #define NAME_EV_TLS 1 // a TLS record holding a ClientHello or ServerHello
+#define NAME_EV_TLS_CONT 2 // the next segment of a ClientHello cut short
 
 // RTTs above this (µs) are discarded as junk rather than annotated.
 #define RTT_MAX_US (60 * 1000000U)

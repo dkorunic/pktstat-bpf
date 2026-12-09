@@ -114,6 +114,12 @@ type tcFragports struct {
 	DstPort uint16
 }
 
+type tcHellocont struct {
+	_         structs.HostLayout
+	NextSeq   uint32
+	Remaining uint32
+}
+
 type tcStatkey struct {
 	_     structs.HostLayout
 	Srcip struct {
@@ -194,6 +200,7 @@ const (
 	tcMapFlowRtt        = "flow_rtt"
 	tcMapFlowTunnel     = "flow_tunnel"
 	tcMapFragPorts      = "frag_ports"
+	tcMapHelloCont      = "hello_cont"
 	tcMapPktCount       = "pkt_count"
 	tcMapTotalCount     = "total_count"
 	tcMapTunnelScratch  = "tunnel_scratch"
@@ -276,6 +283,7 @@ type tcMapSpecs struct {
 	FlowRtt       *ebpf.MapSpec `ebpf:"flow_rtt"`
 	FlowTunnel    *ebpf.MapSpec `ebpf:"flow_tunnel"`
 	FragPorts     *ebpf.MapSpec `ebpf:"frag_ports"`
+	HelloCont     *ebpf.MapSpec `ebpf:"hello_cont"`
 	PktCount      *ebpf.MapSpec `ebpf:"pkt_count"`
 	TotalCount    *ebpf.MapSpec `ebpf:"total_count"`
 	TunnelScratch *ebpf.MapSpec `ebpf:"tunnel_scratch"`
@@ -332,6 +340,7 @@ type tcMaps struct {
 	FlowRtt       *ebpf.Map `ebpf:"flow_rtt"`
 	FlowTunnel    *ebpf.Map `ebpf:"flow_tunnel"`
 	FragPorts     *ebpf.Map `ebpf:"frag_ports"`
+	HelloCont     *ebpf.Map `ebpf:"hello_cont"`
 	PktCount      *ebpf.Map `ebpf:"pkt_count"`
 	TotalCount    *ebpf.Map `ebpf:"total_count"`
 	TunnelScratch *ebpf.Map `ebpf:"tunnel_scratch"`
@@ -348,6 +357,7 @@ func (m *tcMaps) Close() error {
 		m.FlowRtt,
 		m.FlowTunnel,
 		m.FragPorts,
+		m.HelloCont,
 		m.PktCount,
 		m.TotalCount,
 		m.TunnelScratch,

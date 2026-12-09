@@ -12,8 +12,10 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -92,14 +94,76 @@ func scrapeMetrics(pktCount, l7, totalCount *ebpf.Map, start time.Time) (string,
 
 	if aggregateKeyFn != nil {
 		rows, err := processMap(pktCount, l7, start, func([]statEntry) {}, nil)
-		if err != nil && !errors.Is(err, ebpf.ErrIterationAborted) {
+
+		partial := errors.Is(err, ebpf.ErrIterationAborted)
+		if err != nil && !partial {
 			return "", err
 		}
 
-		groups = aggregateStats(filterRows(rows, flowFilter), aggregateKeyFn, runDuration(start))
+		groups = metricGroups.update(filterRows(rows, flowFilter), aggregateKeyFn, partial)
 	}
 
 	return formatMetrics(total, *aggregateBy, groups) + formatProgStats(readProgStats()) + formatNamesLost(), nil
+}
+
+// groupTotals keeps the --metrics group counters monotonic. pkt_count rows
+// vanish under LRU eviction, so a sum over the current rows drops, and
+// Prometheus reads any drop as a counter reset: rate() then shows a spike
+// as large as the group. Each scrape instead adds the rows' growth since
+// the previous one (flowDeltas), so an evicted flow's bytes stay counted.
+// A group with no flows left is dropped (its series goes stale) rather than
+// kept forever, which bounds memory by the live flows as before.
+type groupTotals struct {
+	prev  map[flowID]flowCounters
+	total map[string]*aggEntry
+	mu    sync.Mutex // scrapes may run concurrently
+}
+
+var metricGroups = groupTotals{prev: map[flowID]flowCounters{}, total: map[string]*aggEntry{}}
+
+// update folds one scrape's cumulative, filtered rows into the totals and
+// returns them sorted by key, each with its current flow count. partial
+// marks an aborted map read: absent flows then keep their previous state.
+func (g *groupTotals) update(rows []statEntry, keyOf func(statEntry) string, partial bool) []aggEntry {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	// Flow counts from the cumulative rows, before flowDeltas drops the
+	// ones idle since the last scrape.
+	live := make(map[string]uint64)
+	for _, e := range aggregateStats(rows, keyOf, 1) {
+		live[e.Key] = *e.Flows
+	}
+
+	for _, d := range aggregateStats(flowDeltas(rows, &g.prev, 1, partial), keyOf, 1) {
+		t, ok := g.total[d.Key]
+		if !ok {
+			t = &aggEntry{Key: d.Key}
+			g.total[d.Key] = t
+		}
+
+		t.Bytes += d.Bytes
+		t.Packets += d.Packets
+	}
+
+	out := make([]aggEntry, 0, len(live))
+
+	for k, t := range g.total {
+		n, ok := live[k]
+		if !ok && !partial {
+			delete(g.total, k)
+
+			continue
+		}
+
+		e := *t
+		e.Flows = &n
+		out = append(out, e)
+	}
+
+	slices.SortFunc(out, func(a, b aggEntry) int { return strings.Compare(a.Key, b.Key) })
+
+	return out
 }
 
 // formatMetrics renders the Prometheus text exposition format. keyName is
