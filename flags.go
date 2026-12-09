@@ -89,7 +89,7 @@ func parseFlags() {
 		"in CLI, print per-interval deltas every DURATION instead of one report at exit (0 = disabled)")
 
 	maxEntries = fs.UintLong("max-entries", 0,
-		"override pkt_count, flow_app_proto, flow_rtt, flow_dns, nat_xlat and sock_info map max_entries (0 = compile-time default)")
+		"override the size of the per-flow BPF maps (pkt_count, flow_app_proto, sock_info and the annotation maps; 0 = compile-time default)")
 	topN = fs.UintLong("top", 0, "show only the top N rows (0 = all)")
 	noARP = fs.BoolLong("no-arp", "disable ARP capture in TC/XDP modes (skips parse_arp dispatch)")
 
