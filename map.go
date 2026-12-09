@@ -91,7 +91,7 @@ func internComm(bs [16]int8) string {
 		return s
 	}
 
-	s := bsliceToString(bs[:])
+	s := safeText(bsliceToString(bs[:]))
 	commIntern[bs] = s
 
 	return s

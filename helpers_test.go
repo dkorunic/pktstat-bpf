@@ -277,3 +277,32 @@ func TestMacFromKey(t *testing.T) {
 		t.Errorf("macFromKey(zero) = %q, want empty", got)
 	}
 }
+
+// Local users choose process and cgroup names: no control byte, escape
+// sequence or invalid UTF-8 may reach a terminal or a Prometheus label.
+func TestSafeText(t *testing.T) {
+	t.Parallel()
+
+	for in, want := range map[string]string{
+		"nginx":           "nginx",
+		"":                "",
+		"a b~":            "a b~",
+		"\x1b[2Jowned":    `\x1b[2Jowned`,
+		"tab\tnl\n":       `tab\x09nl\x0a`,
+		"bad\xffutf8\x7f": `bad\xffutf8\x7f`,
+		"café":            `caf\xc3\xa9`,
+	} {
+		if got := safeText(in); got != want {
+			t.Errorf("safeText(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	var comm [16]int8
+	for i, c := range []byte("\x1b]0;x\x07") {
+		comm[i] = int8(c) //nolint:gosec // reinterpreting the byte, as the kernel's char is
+	}
+
+	if got := internComm(comm); got != `\x1b]0;x\x07` {
+		t.Errorf("internComm left %q unescaped", got)
+	}
+}

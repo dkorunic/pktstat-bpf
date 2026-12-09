@@ -1334,7 +1334,9 @@ hello_cont_emit(const pkt_ctx *pc, void *transport, __u32 hdr_len,
   }
 
   __u32 len = l4_len - hdr_len;
-  if (len >= hc->remaining || len > TLS_HELLO_MAX) {
+  // >=, as in hello_cont_note: a piece of TLS_HELLO_MAX goes out capped, so
+  // userspace cannot tell it from a longer one and stops holding the hello.
+  if (len >= hc->remaining || len >= TLS_HELLO_MAX) {
     bpf_map_delete_elem(&hello_cont, &s->fk); // done, or too big to join on
   } else {
     hc->next_seq += len;

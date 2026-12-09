@@ -454,10 +454,6 @@ func startDrops(objs dropObjects, links []link.Link) []link.Link {
 	return append(links, l)
 }
 
-// startNAT loads and attaches the --nat tracker, returning its link and a
-// close function for its objects. A failure — most often the nf_nat module
-// not being loaded — only loses the NAT annotation, so it is a warning and
-// the capture runs on without it.
 // startConnFail attaches the failed-connection tracker (KProbes mode). The
 // tracepoint is 4.16+; without it rows just carry no connFail.
 func startConnFail(prog *ebpf.Program, links []link.Link) []link.Link {
@@ -489,6 +485,10 @@ func startRetransmits(prog *ebpf.Program, links []link.Link) []link.Link {
 	return append(links, l)
 }
 
+// startNAT loads and attaches the --nat tracker, returning its link and a
+// close function for its objects. A failure — most often the nf_nat module
+// not being loaded — only loses the NAT annotation, so it is a warning and
+// the capture runs on without it.
 func startNAT() ([]link.Link, func()) {
 	if !*trackNAT || aggregateTotalsOnly() { // a bare total has no rows to annotate
 		return nil, func() {}

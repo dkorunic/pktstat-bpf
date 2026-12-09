@@ -20,7 +20,8 @@ func TestParseMark(t *testing.T) {
 	}{
 		{in: "0x10", mark: 0x10, mask: 0xffffffff},
 		{in: "0", mark: 0, mask: 0xffffffff},
-		{in: "0xa05/0xf00", mark: 0xa00, mask: 0xf00}, // pre-masked
+		{in: "0xa00/0xf00", mark: 0xa00, mask: 0xf00},
+		{in: "0xa05/0xf00", err: true}, // bit outside the mask: never matches in iptables
 		{in: "16/255", mark: 16, mask: 255},
 		{in: "1/0", err: true},
 		{in: "x", err: true},

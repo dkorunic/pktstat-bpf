@@ -269,6 +269,27 @@ func TestLearnNameTLSContinued(t *testing.T) { //nolint:paralleltest // uses the
 	}
 }
 
+// A continuation of TLS_HELLO_MAX bytes was capped, and the kernel stops
+// following the hello there: it must not stay held, waiting for nothing.
+func TestHelloPartsDropCappedPiece(t *testing.T) { //nolint:paralleltest // package-level helloParts
+	hello := paddedHello("far.example.test", 6000)
+	server := netip.MustParseAddr("198.51.100.77")
+
+	t.Cleanup(func() { clear(helloParts.m) })
+
+	learnName(tlsEvent(nameEvTLS, server, hello[:1448]))
+
+	if len(helloParts.m) != 1 {
+		t.Fatal("first piece not held")
+	}
+
+	learnName(tlsEvent(nameEvTLSCont, server, hello[1448:1448+tlsHelloMax]))
+
+	if len(helloParts.m) != 0 {
+		t.Error("hello still held after a capped piece")
+	}
+}
+
 // Only hellos the kernel will follow are held: not a first piece at the
 // TLS_HELLO_MAX cut, and nothing under KProbes, which has no hello_cont.
 func TestHelloPartsStartOnlyFollowed(t *testing.T) { //nolint:paralleltest // package-level helloParts, helloFollowed

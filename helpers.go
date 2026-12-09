@@ -299,6 +299,36 @@ func dirToString(d uint8) string {
 	return dirNames[d]
 }
 
+// safeText escapes every byte outside printable ASCII as \xNN. Process names
+// (prctl PR_SET_NAME) and cgroup names (delegated subtrees) are set by local
+// users and end up on a terminal and in Prometheus labels, which reject
+// invalid UTF-8: like DNS and SNI names, they must not carry escape
+// sequences or arbitrary bytes there.
+func safeText(s string) string {
+	i := 0
+	for i < len(s) && s[i] >= ' ' && s[i] <= '~' {
+		i++
+	}
+
+	if i == len(s) {
+		return s
+	}
+
+	const hexDigits = "0123456789abcdef"
+
+	b := []byte(s[:i])
+
+	for ; i < len(s); i++ {
+		if c := s[i]; c >= ' ' && c <= '~' {
+			b = append(b, c)
+		} else {
+			b = append(b, '\\', 'x', hexDigits[c>>4], hexDigits[c&0xf])
+		}
+	}
+
+	return string(b)
+}
+
 // bytesToAddr decodes the BPF-side in6_addr-shaped storage into a netip.Addr,
 // unmapping the v4-in-v6 prefix (::ffff:a.b.c.d) back to a 4-byte IPv4 address.
 func bytesToAddr(addr [16]byte) netip.Addr {

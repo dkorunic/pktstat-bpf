@@ -139,8 +139,14 @@ func parseMark(s string) (uint32, uint32, error) {
 		}
 	}
 
-	// Pre-masked, as the BPF side compares (skb->mark & mask) == mark.
-	return uint32(v) & uint32(msk), uint32(msk), nil
+	// iptables (xt_mark) compares (mark & mask) == value unmasked, so a value
+	// with bits outside the mask never matches there; masking them off here
+	// would silently match a wider set instead.
+	if v&^msk != 0 {
+		return 0, 0, fmt.Errorf("%w: value %#x has bits outside mask %#x", errBadMark, v, msk)
+	}
+
+	return uint32(v), uint32(msk), nil
 }
 
 // dropReasonPrefix is stripped from the kernel's enum names for display.

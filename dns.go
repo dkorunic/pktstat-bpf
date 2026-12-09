@@ -344,7 +344,10 @@ func learnName(raw []byte) {
 			helloParts.start(fk, msg)
 		}
 	case nameEvTLSCont:
-		if hello, ok := helloParts.add(fk, msg); ok && (learnSNI(fk, hello) || len(hello) >= tlsRecordLen(hello)) {
+		// A piece of tlsHelloMax was capped, and the kernel stops following
+		// there (hello_cont_emit): nothing more will come for this hello.
+		if hello, ok := helloParts.add(fk, msg); ok &&
+			(learnSNI(fk, hello) || len(hello) >= tlsRecordLen(hello) || len(msg) >= tlsHelloMax) {
 			helloParts.drop(fk)
 		}
 	}

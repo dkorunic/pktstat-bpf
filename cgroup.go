@@ -331,7 +331,7 @@ func cGroupWalk(dir string, mapping map[uint64]string) error {
 			p = "/"
 		}
 
-		mapping[i] = p
+		mapping[i] = safeText(p) // names in delegated subtrees are user-chosen
 
 		return nil
 	})
@@ -402,7 +402,7 @@ func cGroupWatcher(objs cgroupObjects) (*perf.Reader, error) {
 			}
 
 			// The kernel reports the path from the hierarchy root.
-			cgroupPath := bsliceToString(event.Path[:])
+			cgroupPath := safeText(bsliceToString(event.Path[:]))
 			if cgroupPath == "" {
 				cgroupPath = "/"
 			}

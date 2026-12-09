@@ -310,7 +310,7 @@ Every flag can also be set from an environment variable named `PKTSTAT_` plus th
 pktstat-bpf --host 10.0.0.0/8 --port 5432 --proto tcp
 ```
 
-`--netns` keeps only traffic in the given network namespaces: names from `ip netns` (`/run/netns`), inode numbers (`ls -iL /proc/PID/ns/net`), or paths such as `/proc/1234/ns/net`, up to 8 of them. It needs `--kprobes`, `--cgroup` or `--drops`; TC and XDP capture one interface, which lives in a single namespace anyway. `--mark MARK[/MASK]` keeps only packets whose firewall mark matches (`--mark 0x10`, `--mark 0xa00/0xf00`), in TC, cgroup and drops modes.
+`--netns` keeps only traffic in the given network namespaces: names from `ip netns` (`/run/netns`), inode numbers (`ls -iL /proc/PID/ns/net`), or paths such as `/proc/1234/ns/net`, up to 8 of them. It needs `--kprobes`, `--cgroup` or `--drops`; TC and XDP capture one interface, which lives in a single namespace anyway. `--mark MARK[/MASK]` keeps only packets whose firewall mark matches (`--mark 0x10`, `--mark 0xa00/0xf00`), in TC, cgroup and drops modes. As in iptables, the packet's mark is masked and compared with MARK, so MARK may not set bits outside MASK (that is rejected, since it could never match).
 
 `--host` accepts addresses and CIDR prefixes, matched against either end of the flow. `--port` takes ports and inclusive ranges (`53,8000-8100`) and only matches TCP, UDP and SCTP, because ICMP, IGMP, IPsec, GRE, OSPF and ARP use the port fields for other metadata. `--proto` takes the protocol names shown in the output, case-insensitive (`tcp`, `udp`, `icmpv4`, `ipv6-icmp`, `gre`, `arp`, `l2`, …), and an unknown name is rejected. `--host` accepts up to 16 entries.
 
