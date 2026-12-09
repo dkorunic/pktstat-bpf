@@ -899,8 +899,10 @@ static __attribute__((noinline)) __u32
 extract_tcp_flowkey_skb(struct sk_buff *skb, statkey *key, __u16 eth_proto) {
   unsigned char *head = (unsigned char *)BPF_CORE_READ(skb, head);
   __u16 nh_off = BPF_CORE_READ(skb, network_header);
-  // transport_header valid here: IP stack sets it before ip_local_out / ip_rcv.
-  __u16 th_off = BPF_CORE_READ(skb, transport_header);
+  // Not skb->transport_header: at ip_rcv/ipv6_rcv entry it still equals the
+  // network header unless GRO set it (ip_rcv_core fills it in later), which
+  // read the "ports" out of the IP header. Derived from the headers instead.
+  __u32 th_off;
 
   __u8 ip_proto;
 
@@ -915,6 +917,11 @@ extract_tcp_flowkey_skb(struct sk_buff *skb, statkey *key, __u16 eth_proto) {
                  IP4_FRAG_OFFSET_MASK)) {
       return 0;
     }
+    __u8 ihl = BPF_CORE_READ_BITFIELD_PROBED(iphdr, ihl);
+    if (unlikely(ihl < 5)) {
+      return 0;
+    }
+    th_off = (__u32)nh_off + (__u32)ihl * 4;
     __be32 sa = BPF_CORE_READ(iphdr, saddr);
     __be32 da = BPF_CORE_READ(iphdr, daddr);
     MAP_V4_IN_V6(key->srcip, sa);
@@ -955,6 +962,7 @@ extract_tcp_flowkey_skb(struct sk_buff *skb, statkey *key, __u16 eth_proto) {
     if (ip_proto != IPPROTO_TCP) {
       return 0;
     }
+    th_off = (__u32)nh_off + sizeof(*iphdr) + ext_skip;
     BPF_CORE_READ_INTO(&key->srcip, iphdr, saddr);
     BPF_CORE_READ_INTO(&key->dstip, iphdr, daddr);
     break;
@@ -972,7 +980,7 @@ extract_tcp_flowkey_skb(struct sk_buff *skb, statkey *key, __u16 eth_proto) {
   }
 
   key->proto = ip_proto;
-  return (__u32)th_off + (__u32)doff * 4;
+  return th_off + (__u32)doff * 4;
 }
 
 // sniff_tcp_skb performs the L7 detect-and-cache cycle for TCP packets

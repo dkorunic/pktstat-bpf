@@ -303,6 +303,12 @@ func cGroupWalk(dir string, mapping map[uint64]string) error {
 				return nil
 			}
 
+			// Skip an unreadable subtree rather than abort: cgroupInstall
+			// replaces the whole cache with whatever the walk collected.
+			if d != nil && d.IsDir() && path != dir {
+				return fs.SkipDir
+			}
+
 			return err
 		}
 

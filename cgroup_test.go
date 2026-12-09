@@ -439,3 +439,44 @@ func TestCgroupMount(t *testing.T) {
 		t.Error("cgroupMount for an unmounted hierarchy: want error")
 	}
 }
+
+func TestCGroupWalkSkipsUnreadableDir(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode-000 directory")
+	}
+
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	open := filepath.Join(root, "open")
+
+	for _, d := range []string{filepath.Join(locked, "inner"), open} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+
+	mapping := make(map[uint64]string)
+	if err := cGroupWalk(root, mapping); err != nil {
+		t.Fatalf("cGroupWalk: %v, want the unreadable subtree skipped", err)
+	}
+
+	found := false
+
+	for _, p := range mapping {
+		if p == "/open" {
+			found = true
+		}
+	}
+
+	if !found {
+		t.Errorf("sibling of an unreadable dir missing from walk: %v", mapping)
+	}
+}

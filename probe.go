@@ -308,6 +308,17 @@ func haveSockRelease() bool {
 func startCgroup(objs cgroupSkbObjects, cgroupPath string, compat cgroupCompat, links []link.Link) []link.Link {
 	var l link.Link
 
+	// Fatal after an attach must detach first: log.Fatalf skips run's defers,
+	// and before 5.7 a cgroup attach is legacy PROG_ATTACH, which outlives
+	// the process.
+	fatalf := func(format string, v ...any) {
+		for _, l := range links {
+			_ = l.Close()
+		}
+
+		log.Fatalf(format, v...)
+	}
+
 	err := features.HaveProgramType(ebpf.CGroupSKB)
 	if errors.Is(err, ebpf.ErrNotSupported) {
 		log.Fatalf("CgroupSKB not supported on this kernel")
@@ -324,7 +335,7 @@ func startCgroup(objs cgroupSkbObjects, cgroupPath string, compat cgroupCompat, 
 			Path:    cgroupPath,
 		})
 		if err != nil {
-			log.Fatalf("Error attaching CgroupSockCreate to %s: %v", cgroupPath, err)
+			fatalf("Error attaching CgroupSockCreate to %s: %v", cgroupPath, err)
 		}
 
 		links = append(links, l)
@@ -353,7 +364,7 @@ func startCgroup(objs cgroupSkbObjects, cgroupPath string, compat cgroupCompat, 
 		Path:    cgroupPath,
 	})
 	if err != nil {
-		log.Fatalf("Error attaching CgroupSkbIngress to %s: %v", cgroupPath, err)
+		fatalf("Error attaching CgroupSkbIngress to %s: %v", cgroupPath, err)
 	}
 
 	links = append(links, l)
@@ -364,7 +375,7 @@ func startCgroup(objs cgroupSkbObjects, cgroupPath string, compat cgroupCompat, 
 		Path:    cgroupPath,
 	})
 	if err != nil {
-		log.Fatalf("Error attaching CgroupSkbEgress to %s: %v", cgroupPath, err)
+		fatalf("Error attaching CgroupSkbEgress to %s: %v", cgroupPath, err)
 	}
 
 	links = append(links, l)

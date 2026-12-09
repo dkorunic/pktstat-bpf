@@ -213,6 +213,11 @@ int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
   __builtin_memset(&key, 0, sizeof(key));
 
   pid_t pid = bpf_get_current_pid_tgid() >> 32;
+  __u64 tid = bpf_get_current_pid_tgid();
+
+  // Drop any stash a missed return left behind, so the kretprobe of a call
+  // that bails out below cannot count it against the old flow.
+  bpf_map_delete_elem(&tcp_send_inflight, &tid);
 
   if (!process_tcp(false, sk, &key, pid))
     return 0;
@@ -224,7 +229,6 @@ int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
   key.netns = sk_netns(sk);
   key.dir = DIR_OUT;
 
-  __u64 tid = bpf_get_current_pid_tgid();
   bpf_map_update_elem(&tcp_send_inflight, &tid, &key, BPF_ANY);
 
   sniff_tcp_sendmsg(ctx, msg, size, &key);
@@ -632,17 +636,13 @@ int BPF_KPROBE(tcp_retransmit_skb, struct sock *sk, struct sk_buff *skb) {
   statkey key;
   __builtin_memset(&key, 0, sizeof(key));
 
-  pid_t pid = bpf_get_current_pid_tgid() >> 32;
-
-  if (!process_tcp(false, sk, &key, pid)) {
+  // Retransmits fire mostly from the RTO/TLP timers and ACK processing in
+  // softirq, on whatever task the CPU interrupted: no pid/comm/cgroup (see
+  // attribute_sender), or one flow's retransmits split across unrelated tasks.
+  if (!process_tcp(false, sk, &key, 0)) {
     return 0;
   }
   key.proto = PROTO_TCP_RETX;
-
-  if (pid > 0) {
-    bpf_get_current_comm(&key.comm, sizeof(key.comm));
-  }
-  key.cgroupid = get_current_cgroup_id();
 
   __u32 skb_len = BPF_CORE_READ(skb, len);
   key.netns = sk_netns(sk);
@@ -827,10 +827,15 @@ int inet_sock_set_state(struct trace_event_raw_inet_sock_set_state *ctx) {
     }
     return 0;
   }
+  // Accepted side: still in SYN_RECV, or reset later on a flow the
+  // ESTABLISHED transition recorded as ours to serve.
+  __u8 *seen_role = bpf_map_lookup_elem(&flow_role, &fk);
+  bool inbound =
+      old == TCP_SYN_RECV || (seen_role && *seen_role == ROLE_SERVER);
   connfail cf = {
       .netns = key.netns,
       .reason = conn_fail_reason(err),
-      .dir = old == TCP_SYN_RECV ? DIR_IN : DIR_OUT,
+      .dir = inbound ? DIR_IN : DIR_OUT,
   };
   bpf_map_update_elem(&conn_fail, &fk, &cf, BPF_ANY);
   return 0;
