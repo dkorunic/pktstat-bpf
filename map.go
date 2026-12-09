@@ -304,7 +304,8 @@ func nameHosts(e *statEntry, proto uint8) {
 		e.SrcNetName, e.DstNetName = netNames.lookup(e.SrcIP), netNames.lookup(e.DstIP)
 	}
 
-	if withCommunityID {
+	// ARP carries IPs but is no IP flow: Zeek and Suricata give it no ID.
+	if withCommunityID && proto != protoARPNum {
 		if proto == protoTCPRetx {
 			proto = protoTCPNum
 		}
@@ -788,6 +789,7 @@ const (
 	protoTCPRetx uint8 = 253
 	protoTCPNum  uint8 = 6
 	protoL2Num   uint8 = 252 // PROTO_L2_FAKE: MACs in the address slots
+	protoARPNum  uint8 = 254 // PROTO_ARP_FAKE
 )
 
 // statkeyToFlowkey derives the canonical 5-tuple flowkey from a tcStatkey,

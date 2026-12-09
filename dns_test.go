@@ -268,3 +268,34 @@ func TestLearnNameTLSContinued(t *testing.T) { //nolint:paralleltest // uses the
 		t.Errorf("orphan continuation named %q", got)
 	}
 }
+
+// Only hellos the kernel will follow are held: not a first piece at the
+// TLS_HELLO_MAX cut, and nothing under KProbes, which has no hello_cont.
+func TestHelloPartsStartOnlyFollowed(t *testing.T) { //nolint:paralleltest // package-level helloParts, helloFollowed
+	hello := paddedHello("late.example.test", 3000)
+	fk := tcFlowkey{SrcPort: 1}
+
+	t.Cleanup(func() { helloFollowed = true; clear(helloParts.m) })
+
+	helloParts.start(fk, hello[:tlsHelloMax])
+
+	if len(helloParts.m) != 0 {
+		t.Error("held a piece cut at TLS_HELLO_MAX")
+	}
+
+	helloFollowed = false
+
+	helloParts.start(fk, hello[:1448])
+
+	if len(helloParts.m) != 0 {
+		t.Error("held a piece with no hello_cont to follow it")
+	}
+
+	helloFollowed = true
+
+	helloParts.start(fk, hello[:1448])
+
+	if len(helloParts.m) != 1 {
+		t.Error("did not hold a followed piece")
+	}
+}

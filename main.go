@@ -190,6 +190,7 @@ func run() int { //nolint:maintidx // the mode switch: each case wires one objec
 		flowDNSMap = objsKprobe.FlowDns
 		dnsEvents = objsKprobe.DnsEvents
 		connFailMap = objsKprobe.ConnFail
+		helloFollowed = false // no hello_cont: hellos come from one buffer
 		flowRoleMap = objsKprobe.FlowRole
 		flowConnectMap = objsKprobe.FlowConnect
 

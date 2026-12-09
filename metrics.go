@@ -170,9 +170,8 @@ func (g *groupTotals) update(rows []statEntry, keyOf func(statEntry) string, par
 // the --aggregate-by key and becomes the label name of the group series;
 // every aggregate key is already a valid label name.
 //
-// Group counters are sums over pkt_count, an LRU: an evicted flow makes its
-// group's counter drop, which Prometheus reads as a counter reset. Raise
-// --max-entries if the LRU-loss warning fires.
+// Group counters come from groupTotals, so they stay monotonic while
+// pkt_count evicts flows; only a group with no live flows left goes stale.
 func formatMetrics(total aggEntry, keyName string, groups []aggEntry) string {
 	var sb strings.Builder
 

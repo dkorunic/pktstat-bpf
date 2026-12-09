@@ -1506,6 +1506,19 @@ func TestAggKeysPortsAndNets(t *testing.T) {
 		t.Errorf("ICMP has no ports, portKey = %q", got)
 	}
 
+	// Retransmits group with their connection, not apart from it.
+	if got := portKey(protoRetx, 443); got != "443/TCP" {
+		t.Errorf("retx portKey = %q, want 443/TCP", got)
+	}
+
+	retx := statEntry{
+		Proto: protoRetx, Role: roleClient,
+		DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: 443,
+	}
+	if got := serviceKey(retx); got != "192.0.2.1:443/TCP" {
+		t.Errorf("retx serviceKey = %q, want 192.0.2.1:443/TCP", got)
+	}
+
 	if got := netKey(netip.MustParseAddr("2001:db8:1:2:3::4")); got != "2001:db8:1:2::/64" {
 		t.Errorf("v6 netKey = %q", got)
 	}

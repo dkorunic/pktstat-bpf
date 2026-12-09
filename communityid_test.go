@@ -95,3 +95,25 @@ func TestCommunityIDMappedV4(t *testing.T) {
 		t.Errorf("L2 row: got %q, want empty", got)
 	}
 }
+
+// ARP rows carry IPs but are no IP flow; they get no Community ID.
+func TestCommunityIDSkipsARP(t *testing.T) { //nolint:paralleltest // sets withCommunityID
+	saved := withCommunityID
+	withCommunityID = true
+
+	t.Cleanup(func() { withCommunityID = saved })
+
+	e := statEntry{SrcIP: netip.MustParseAddr("192.0.2.1"), DstIP: netip.MustParseAddr("192.0.2.2")}
+
+	nameHosts(&e, protoARPNum)
+
+	if e.CommunityID != "" {
+		t.Errorf("ARP row got Community ID %q", e.CommunityID)
+	}
+
+	nameHosts(&e, protoUDPNum)
+
+	if e.CommunityID == "" {
+		t.Error("UDP row got no Community ID")
+	}
+}

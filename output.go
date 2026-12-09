@@ -649,7 +649,17 @@ func portKey(proto string, port uint16) string {
 		return ""
 	}
 
-	return strconv.FormatUint(uint64(port), 10) + "/" + proto
+	return strconv.FormatUint(uint64(port), 10) + "/" + l4Name(proto)
+}
+
+// l4Name folds TCP-RETX into TCP: a retransmit belongs to the same port and
+// service as the rest of its connection.
+func l4Name(proto string) string {
+	if proto == protoRetx {
+		return protoTCP
+	}
+
+	return proto
 }
 
 // Prefix lengths for the srcnet/dstnet grouping: the conventional smallest
@@ -724,9 +734,9 @@ var aggKeyFuncs = map[string]func(statEntry) string{
 func serviceKey(e statEntry) string {
 	switch e.Role {
 	case roleServer:
-		return netip.AddrPortFrom(e.SrcIP, e.SrcPort).String() + "/" + e.Proto
+		return netip.AddrPortFrom(e.SrcIP, e.SrcPort).String() + "/" + l4Name(e.Proto)
 	case roleClient:
-		return netip.AddrPortFrom(e.DstIP, e.DstPort).String() + "/" + e.Proto
+		return netip.AddrPortFrom(e.DstIP, e.DstPort).String() + "/" + l4Name(e.Proto)
 	}
 
 	return ""

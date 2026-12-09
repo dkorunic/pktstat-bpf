@@ -42,6 +42,7 @@ const (
 	nameEvTLS     = 1    // NAME_EV_TLS
 	nameEvTLSCont = 2    // NAME_EV_TLS_CONT: the next segment of a cut-short hello
 	helloPartsMax = 1024 // HELLO_CONT_ENTRIES: hellos the kernel follows at once
+	tlsHelloMax   = 2048 // TLS_HELLO_MAX: a first piece this long is not followed
 	dnsReadBackof = 10 * time.Millisecond
 )
 
@@ -385,9 +386,15 @@ type helloBuf struct {
 
 var helloParts = helloBuf{m: make(map[tcFlowkey][]byte)}
 
-// start keeps the first piece of a hello whose record runs past it.
+// helloFollowed is whether the kernel sends the rest of a cut-short
+// ClientHello: packet modes only, KProbes has no hello_cont (set in run).
+var helloFollowed = true
+
+// start keeps the first piece of a hello whose record runs past it, when
+// the kernel will follow it (hello_cont_note's conditions): anything else
+// would sit here until the reset at helloPartsMax, taking live ones with it.
 func (h *helloBuf) start(fk tcFlowkey, part []byte) {
-	if len(part) <= tlsRecordHdr || part[tlsRecordHdr] != tlsClientHello || tlsRecordLen(part) <= len(part) {
+	if !helloFollowed || len(part) >= tlsHelloMax || len(part) <= tlsRecordHdr || part[tlsRecordHdr] != tlsClientHello || tlsRecordLen(part) <= len(part) {
 		return
 	}
 
