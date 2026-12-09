@@ -28,6 +28,7 @@ static __attribute__((noinline)) __u8 drop_parse(struct sk_buff *skb,
   __u32 tail = (__u32)BPF_CORE_READ(skb, tail);
   __u16 proto = bpf_ntohs(BPF_CORE_READ(skb, protocol));
   __u32 l4;
+  __u32 l4_len = 0; // IPv4 only: IGMP infers its version from it
   __u8 ip_proto;
 
   // Until an IP header is read the row is L2, keyed by EtherType: a drop
@@ -59,6 +60,8 @@ static __attribute__((noinline)) __u8 drop_parse(struct sk_buff *skb,
       return 0; // non-first fragment: no L4 header
     }
     l4 = (__u32)nh + (__u32)ihl * 4;
+    __u32 tot = bpf_ntohs(ih.tot_len);
+    l4_len = tot > (__u32)ihl * 4 ? tot - (__u32)ihl * 4 : 0;
     break;
   }
   case ETH_P_IPV6: {
@@ -98,6 +101,7 @@ static __attribute__((noinline)) __u8 drop_parse(struct sk_buff *skb,
     }
     // fallthrough
   case IPPROTO_UDP:
+  case IPPROTO_SCTP:
     key->src_port = ((__u16)b[0] << 8) | b[1];
     key->dst_port = ((__u16)b[2] << 8) | b[3];
     break;
@@ -105,6 +109,10 @@ static __attribute__((noinline)) __u8 drop_parse(struct sk_buff *skb,
   case IPPROTO_ICMPV6:
     key->src_port = b[0]; // type
     key->dst_port = b[1]; // code
+    break;
+  case IPPROTO_IGMP:
+    key->src_port = b[0]; // type
+    key->dst_port = igmp_version(b[0], b[1], l4_len);
     break;
   }
 

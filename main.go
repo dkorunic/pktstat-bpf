@@ -265,6 +265,8 @@ func run() int {
 		dnsEvents = objsTC.DnsEvents
 
 		setIfaceNames(ifaces)
+		enableTCCgroups()
+
 		links = startTC(objsTC, ifaces, links)
 	}
 
@@ -382,6 +384,25 @@ func lookupIfaces(names string) []*net.Interface {
 // the key's netns slot carries the interface index (see statkey in
 // bpf/counter_common.h), which addStats turns into statEntry.Iface.
 var ifaceNames map[uint32]string
+
+// tcCgroups is set when TC egress rows carry a resolvable cgroup id: the BPF
+// side tags them with bpf_skb_cgroup_id, which names a cgroup v2 cgroup, so
+// a v1-only host has nothing to resolve it against.
+var tcCgroups bool
+
+// enableTCCgroups readies the cgroup path cache for TC egress rows. There is
+// no cgroup_mkdir watcher in TC mode: a miss triggers a (debounced) walk.
+func enableTCCgroups() {
+	magic, err := getCgroupFsMagic()
+	if err != nil || magic != Cgroup2FsMagic {
+		return
+	}
+
+	setCgroupHierarchy(magic, false)
+	cGroupCacheInit()
+
+	tcCgroups = true
+}
 
 func setIfaceNames(ifaces []*net.Interface) {
 	ifaceNames = make(map[uint32]string, len(ifaces))
@@ -507,6 +528,8 @@ func readFlows(pktCount, l7Map, totalCount *ebpf.Map, startTime time.Time,
 		warnUnattributed(total.Bytes, m)
 	}
 
+	warnHalfOpen(m)
+
 	return m, nil
 }
 
@@ -605,6 +628,10 @@ func runInterval(ctx context.Context, pktCount, l7Map, totalCount *ebpf.Map, sta
 
 			m = filterRows(flowDeltas(m, &prevFlows, dur, partial), flowFilter)
 			bitrateSort(m)
+
+			// On the interval's rows only, so an old scan is not re-reported
+			// every tick; flags are cumulative, which is what isHalfOpen needs.
+			warnHalfOpen(m)
 
 			for i := range m {
 				m[i].Time = now

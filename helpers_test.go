@@ -10,6 +10,20 @@ import (
 	"testing"
 )
 
+func TestIGMPTypeName(t *testing.T) {
+	t.Parallel()
+
+	const report = "report"
+
+	for in, want := range map[uint16]string{
+		0x11: "query", 0x12: report, 0x16: report, 0x22: report, 0x17: "leave", 0x30: "0x30",
+	} {
+		if got := igmpTypeName(in); got != want {
+			t.Errorf("igmpTypeName(%#x) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestOSPFTypeName(t *testing.T) {
 	t.Parallel()
 

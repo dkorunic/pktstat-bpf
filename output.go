@@ -43,6 +43,8 @@ const (
 	protoAH     = "IPSEC-AH"
 	protoGRE    = "GRE"
 	protoOSPF   = "OSPFIGP"
+	protoIGMP   = "IGMP"
+	protoSCTP   = "SCTP"
 	protoARP    = "ARP"
 	protoL2     = "L2"
 	protoRetx   = "TCP-RETX"
@@ -220,82 +222,7 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 			}
 		}
 
-		switch v.Proto {
-		case protoICMPv4, protoICMPv6:
-			sb.WriteString(", src: ")
-			addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-			sb.Write(addrBuf)
-			sb.WriteString(", dst: ")
-			addrBuf = v.DstIP.AppendTo(addrBuf[:0])
-			sb.Write(addrBuf)
-			sb.WriteString(", type: ")
-			sb.WriteString(strconv.FormatUint(uint64(v.SrcPort), 10))
-			sb.WriteString(", code: ")
-			sb.WriteString(strconv.FormatUint(uint64(v.DstPort), 10))
-		case protoESP, protoAH:
-			spi := uint32(v.SrcPort)<<16 | uint32(v.DstPort)
-			sb.WriteString(", src: ")
-			addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-			sb.Write(addrBuf)
-			sb.WriteString(", dst: ")
-			addrBuf = v.DstIP.AppendTo(addrBuf[:0])
-			sb.Write(addrBuf)
-			sb.WriteString(", spi: 0x")
-			sb.WriteString(strconv.FormatUint(uint64(spi), 16))
-		case protoGRE:
-			sb.WriteString(", src: ")
-			addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-			sb.Write(addrBuf)
-			sb.WriteString(", dst: ")
-			addrBuf = v.DstIP.AppendTo(addrBuf[:0])
-			sb.Write(addrBuf)
-			sb.WriteString(", inner: ")
-			sb.WriteString(etherTypeName(v.SrcPort))
-			sb.WriteString(", flags: 0x")
-			addrBuf = appendHex16(addrBuf[:0], v.DstPort)
-			sb.Write(addrBuf)
-		case protoOSPF:
-			sb.WriteString(", src: ")
-			addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-			sb.Write(addrBuf)
-			sb.WriteString(", dst: ")
-			addrBuf = v.DstIP.AppendTo(addrBuf[:0])
-			sb.Write(addrBuf)
-			sb.WriteString(", type: ")
-			sb.WriteString(ospfTypeName(v.SrcPort))
-			sb.WriteString(", v")
-			sb.WriteString(strconv.FormatUint(uint64(v.DstPort), 10))
-		case protoARP:
-			sb.WriteString(", src: ")
-			addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-			sb.Write(addrBuf)
-			sb.WriteString(", dst: ")
-			addrBuf = v.DstIP.AppendTo(addrBuf[:0])
-			sb.Write(addrBuf)
-			sb.WriteString(", op: ")
-			sb.WriteString(arpOpName(v.SrcPort))
-		case protoL2:
-			if v.SrcMAC != "" {
-				sb.WriteString(", src: ")
-				sb.WriteString(v.SrcMAC)
-				sb.WriteString(", dst: ")
-				sb.WriteString(v.DstMAC)
-			}
-
-			sb.WriteString(", type: ")
-			sb.WriteString(l2TypeName(v.SrcPort, v.DstPort))
-		default:
-			sb.WriteString(", src: ")
-			addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
-			addrBuf = append(addrBuf, ':')
-			addrBuf = strconv.AppendUint(addrBuf, uint64(v.SrcPort), 10)
-			sb.Write(addrBuf)
-			sb.WriteString(", dst: ")
-			addrBuf = v.DstIP.AppendTo(addrBuf[:0])
-			addrBuf = append(addrBuf, ':')
-			addrBuf = strconv.AppendUint(addrBuf, uint64(v.DstPort), 10)
-			sb.Write(addrBuf)
-		}
+		addrBuf = writeEndpoints(&sb, &v, addrBuf)
 
 		if v.SrcHost != "" {
 			sb.WriteString(", srcHost: ")
@@ -330,11 +257,12 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 				sb.WriteString(", comm: ")
 				sb.WriteString(v.Comm)
 			}
+		}
 
-			if v.CGroup != "" {
-				sb.WriteString(", cgroup: ")
-				sb.WriteString(v.CGroup)
-			}
+		// Also TC egress rows, which carry the sending socket's cgroup.
+		if v.CGroup != "" {
+			sb.WriteString(", cgroup: ")
+			sb.WriteString(v.CGroup)
 		}
 
 		writeWhere(&sb, v)
@@ -342,6 +270,87 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 	}
 
 	return sb.String()
+}
+
+// writeEndpoints appends a row's endpoints and, for protocols that pack
+// metadata into the port slots, that metadata decoded. addrBuf is scratch,
+// returned for reuse.
+func writeEndpoints(sb *strings.Builder, v *statEntry, addrBuf []byte) []byte {
+	// Address-only endpoints, for protocols without ports.
+	addrs := func() {
+		sb.WriteString(", src: ")
+		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
+		sb.Write(addrBuf)
+		sb.WriteString(", dst: ")
+		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		sb.Write(addrBuf)
+	}
+
+	// typeVer appends ", type: NAME" and, when known, ", vN".
+	typeVer := func(name string) {
+		sb.WriteString(", type: ")
+		sb.WriteString(name)
+
+		if v.DstPort != 0 {
+			sb.WriteString(", v")
+			sb.WriteString(strconv.FormatUint(uint64(v.DstPort), 10))
+		}
+	}
+
+	switch v.Proto {
+	case protoICMPv4, protoICMPv6:
+		addrs()
+		sb.WriteString(", type: ")
+		sb.WriteString(strconv.FormatUint(uint64(v.SrcPort), 10))
+		sb.WriteString(", code: ")
+		sb.WriteString(strconv.FormatUint(uint64(v.DstPort), 10))
+	case protoESP, protoAH:
+		addrs()
+		sb.WriteString(", spi: 0x")
+		sb.WriteString(strconv.FormatUint(uint64(uint32(v.SrcPort)<<16|uint32(v.DstPort)), 16))
+	case protoGRE:
+		addrs()
+		sb.WriteString(", inner: ")
+		sb.WriteString(etherTypeName(v.SrcPort))
+		sb.WriteString(", flags: 0x")
+
+		addrBuf = appendHex16(addrBuf[:0], v.DstPort)
+		sb.Write(addrBuf)
+	case protoOSPF:
+		addrs()
+		typeVer(ospfTypeName(v.SrcPort))
+	case protoIGMP:
+		addrs()
+		typeVer(igmpTypeName(v.SrcPort))
+	case protoARP:
+		addrs()
+		sb.WriteString(", op: ")
+		sb.WriteString(arpOpName(v.SrcPort))
+	case protoL2:
+		if v.SrcMAC != "" {
+			sb.WriteString(", src: ")
+			sb.WriteString(v.SrcMAC)
+			sb.WriteString(", dst: ")
+			sb.WriteString(v.DstMAC)
+		}
+
+		sb.WriteString(", type: ")
+		sb.WriteString(l2TypeName(v.SrcPort, v.DstPort))
+	default:
+		// addr:port without IPv6 brackets, as this output always had.
+		sb.WriteString(", src: ")
+		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
+		addrBuf = append(addrBuf, ':')
+		addrBuf = strconv.AppendUint(addrBuf, uint64(v.SrcPort), 10)
+		sb.Write(addrBuf)
+		sb.WriteString(", dst: ")
+		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		addrBuf = append(addrBuf, ':')
+		addrBuf = strconv.AppendUint(addrBuf, uint64(v.DstPort), 10)
+		sb.Write(addrBuf)
+	}
+
+	return addrBuf
 }
 
 // writeWhere appends where a row was counted, when that is not implied:
@@ -378,7 +387,7 @@ func outputJSON[T any](m []T) {
 
 // MarshalJSON augments the default struct-tag encoding with protocol-aware
 // fields for the protocols where src_port/dst_port carry packed metadata
-// (ESP/AH SPI, ARP opcode, OSPF type/version, GRE inner protocol/flags).
+// (ESP/AH SPI, ARP opcode, OSPF and IGMP type/version, GRE inner protocol/flags).
 //
 // Existing fields (srcPort, dstPort, proto, srcIp, dstIp, etc.) are always
 // emitted, so consumers that ignore the new fields keep their current shape.
@@ -394,9 +403,11 @@ func (e *statEntry) MarshalJSON() ([]byte, error) {
 		ARPOp    string  `json:"arpOp,omitempty"`
 		L2Type   string  `json:"l2Type,omitempty"`
 		OSPFType string  `json:"ospfType,omitempty"`
+		IGMPType string  `json:"igmpType,omitempty"`
 		GREInner string  `json:"greInner,omitempty"`
 		TCPFlags string  `json:"tcpFlags,omitempty"`
 		OSPFVer  uint8   `json:"ospfVersion,omitempty"`
+		IGMPVer  uint8   `json:"igmpVersion,omitempty"`
 	}
 
 	ext := extended{alias: (*alias)(e), TCPFlags: tcpFlagsString(e.TCPFlags)}
@@ -416,6 +427,9 @@ func (e *statEntry) MarshalJSON() ([]byte, error) {
 	case protoOSPF:
 		ext.OSPFType = ospfTypeName(e.SrcPort)
 		ext.OSPFVer = uint8(e.DstPort) //nolint:gosec // OSPF version is 2 or 3
+	case protoIGMP:
+		ext.IGMPType = igmpTypeName(e.SrcPort)
+		ext.IGMPVer = uint8(e.DstPort) //nolint:gosec // IGMP version is 1-3
 	case protoGRE:
 		ext.GREInner = etherTypeName(e.SrcPort)
 		flags := e.DstPort
@@ -554,7 +568,7 @@ func exceedsRate(agg []aggEntry, limit float64, rate func(aggEntry) float64) boo
 // ICMP, ESP/AH, GRE, OSPF and ARP pack unrelated metadata into those fields,
 // so port filters and port grouping must ignore them.
 func hasL4Ports(proto string) bool {
-	return proto == protoTCP || proto == protoUDP || proto == protoRetx
+	return proto == protoTCP || proto == protoUDP || proto == protoSCTP || proto == protoRetx
 }
 
 // portKey renders a port with its protocol ("443/TCP"), since the same number
@@ -900,7 +914,7 @@ func parseFlowFilter(hosts, ports, protos string, netns []uint32) (*flowFilterSp
 			continue
 		}
 
-		n, err := strconv.ParseUint(p, 10, 16)
+		lo, hi, err := parsePortRange(p)
 		if err != nil {
 			return nil, fmt.Errorf("port %q: %w", p, err)
 		}
@@ -909,7 +923,10 @@ func parseFlowFilter(hosts, ports, protos string, netns []uint32) (*flowFilterSp
 			f.ports = make(map[uint16]struct{})
 		}
 
-		f.ports[uint16(n)] = struct{}{}
+		// The BPF side is a 65536-bit bitmap, so a range costs nothing there.
+		for n := int(lo); n <= int(hi); n++ {
+			f.ports[uint16(n)] = struct{}{} //nolint:gosec // n is within [lo, hi]
+		}
 	}
 
 	for p := range strings.SplitSeq(protos, ",") {
@@ -936,9 +953,35 @@ func parseFlowFilter(hosts, ports, protos string, netns []uint32) (*flowFilterSp
 	return f, nil
 }
 
+// parsePortRange parses a port ("443") or an inclusive range ("8000-8100").
+func parsePortRange(s string) (uint16, uint16, error) {
+	a, b, isRange := strings.Cut(s, "-")
+
+	lo, err := strconv.ParseUint(strings.TrimSpace(a), 10, 16)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	if !isRange {
+		return uint16(lo), uint16(lo), nil
+	}
+
+	hi, err := strconv.ParseUint(strings.TrimSpace(b), 10, 16)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	if hi < lo {
+		return 0, 0, errPortRangeOrder
+	}
+
+	return uint16(lo), uint16(hi), nil
+}
+
 var (
-	errTooManyHosts = fmt.Errorf("at most %d --host entries are supported", filterMaxNets)
-	errUnknownProto = errors.New("unknown protocol")
+	errPortRangeOrder = errors.New("range end is below its start")
+	errTooManyHosts   = fmt.Errorf("at most %d --host entries are supported", filterMaxNets)
+	errUnknownProto   = errors.New("unknown protocol")
 )
 
 // lookupProto resolves a protocol name case-insensitively against the names

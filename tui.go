@@ -108,10 +108,13 @@ func drawTUI(pktCount, l7, totalCount *ebpf.Map, startTime time.Time) {
 	}
 
 	// Only touched on the tview goroutine: by input handlers and draw closures.
-	var lastLoss float64
+	var (
+		lastLoss     float64
+		lastHalfOpen string
+	)
 
-	updateInfo := func(loss float64) {
-		lastLoss = loss
+	updateInfo := func(loss float64, halfOpen string) {
+		lastLoss, lastHalfOpen = loss, halfOpen
 
 		status := "view: flows"
 		if i := st.aggIdx.Load(); i >= 0 {
@@ -130,9 +133,13 @@ func drawTUI(pktCount, l7, totalCount *ebpf.Map, startTime time.Time) {
 			status += fmt.Sprintf(" • %.1f%% of bytes unattributed (LRU eviction, raise --max-entries)", 100*loss)
 		}
 
+		if halfOpen != "" {
+			status += " • " + halfOpen
+		}
+
 		infoView.SetText(modeText + "\n" + status)
 	}
-	updateInfo(0)
+	updateInfo(0, "")
 
 	statsTable.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
 		switch r := event.Rune(); r {
@@ -142,7 +149,7 @@ func drawTUI(pktCount, l7, totalCount *ebpf.Map, startTime time.Time) {
 			statsTable.Select(0, 0)
 		case 'p', 'P':
 			st.paused.Store(!st.paused.Load())
-			updateInfo(lastLoss)
+			updateInfo(lastLoss, lastHalfOpen)
 		case 'a', 'A':
 			// Cycle per-flow → each grouping key → back to per-flow.
 			next := st.aggIdx.Load() + 1
@@ -152,7 +159,7 @@ func drawTUI(pktCount, l7, totalCount *ebpf.Map, startTime time.Time) {
 
 			st.aggIdx.Store(next)
 			statsTable.Select(0, 0)
-			updateInfo(lastLoss)
+			updateInfo(lastLoss, lastHalfOpen)
 		case '/':
 			app.SetFocus(filterInput)
 
@@ -175,7 +182,7 @@ func drawTUI(pktCount, l7, totalCount *ebpf.Map, startTime time.Time) {
 		f := strings.ToLower(strings.TrimSpace(filterInput.GetText()))
 		st.textFilter.Store(&f)
 		statsTable.Select(0, 0)
-		updateInfo(lastLoss)
+		updateInfo(lastLoss, lastHalfOpen)
 		app.SetFocus(statsTable)
 	})
 
@@ -259,7 +266,7 @@ func rowMatchesText(e statEntry, needle string) bool {
 // Columns: bitrate, packets, bytes, proto, l7, dir, src, dst, type/spi/inner/opcode,
 // code/flags/version, plus pid/comm/cgroup when --kprobes or --cgroup is set.
 // The grouped view reuses the leading cells for aggHeaders and blanks the rest.
-func updateStatsTable(app *tview.Application, table *tview.Table, st *tuiState, updateInfo func(float64),
+func updateStatsTable(app *tview.Application, table *tview.Table, st *tuiState, updateInfo func(float64, string),
 	pktCount, l7, totalCount *ebpf.Map, startTime time.Time, done <-chan struct{},
 ) {
 	ticker := time.NewTicker(*refresh)
@@ -286,6 +293,11 @@ func updateStatsTable(app *tview.Application, table *tview.Table, st *tuiState, 
 	// Drop pid/comm/cgroup/netns columns when not in --kprobes / --cgroup mode.
 	if !processInfoMode() {
 		headers = headers[:10]
+
+		// TC egress rows carry the sending socket's cgroup.
+		if tcCgroups {
+			headers = append(headers, "cgroup")
+		}
 	}
 
 	// Drops have no L7 or direction; those columns show reason and netns.
@@ -347,6 +359,8 @@ func updateStatsTable(app *tview.Application, table *tview.Table, st *tuiState, 
 			loss = unattributedShare(total.Bytes, snapshot)
 		}
 
+		halfOpen := halfOpenSummary(snapshot)
+
 		snapshot = filterRows(snapshot, flowFilter)
 		if needle := *st.textFilter.Load(); needle != "" {
 			snapshot = filterRows(snapshot, func(e statEntry) bool { return rowMatchesText(e, needle) })
@@ -379,7 +393,7 @@ func updateStatsTable(app *tview.Application, table *tview.Table, st *tuiState, 
 		app.QueueUpdateDraw(func() {
 			defer slotMu[thisBuf].Unlock()
 
-			updateInfo(loss)
+			updateInfo(loss, halfOpen)
 
 			// Build header cells once; their text follows the current view.
 			if headerCells == nil {
@@ -538,6 +552,19 @@ func fillFlowRow(row []*tview.TableCell, v statEntry, showProcInfo bool, addrBuf
 		addrBuf = append(addrBuf[:0], 'v')
 		addrBuf = strconv.AppendUint(addrBuf, uint64(v.DstPort), 10)
 		row[9].Text = string(addrBuf)
+	case protoIGMP:
+		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
+		row[6].Text = string(addrBuf)
+		addrBuf = v.DstIP.AppendTo(addrBuf[:0])
+		row[7].Text = string(addrBuf)
+		row[8].Text = igmpTypeName(v.SrcPort)
+		row[9].Text = ""
+
+		if v.DstPort != 0 {
+			addrBuf = append(addrBuf[:0], 'v')
+			addrBuf = strconv.AppendUint(addrBuf, uint64(v.DstPort), 10)
+			row[9].Text = string(addrBuf)
+		}
 	case protoARP:
 		addrBuf = v.SrcIP.AppendTo(addrBuf[:0])
 		row[6].Text = string(addrBuf)
@@ -575,6 +602,8 @@ func fillFlowRow(row []*tview.TableCell, v statEntry, showProcInfo bool, addrBuf
 		row[11].Text = v.Comm
 		row[12].Text = v.CGroup
 		row[13].Text = netnsLabel(v)
+	} else if tcCgroups {
+		row[10].Text = v.CGroup
 	}
 
 	return addrBuf

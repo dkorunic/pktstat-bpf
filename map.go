@@ -417,7 +417,7 @@ func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow 
 		Bitrate:   8 * float64(val.Bytes) / dur,
 		Pid:       pid,
 		Comm:      internComm(key.Comm),
-		CGroup:    cGroupToPath(key.Cgroupid),
+		CGroup:    cgroupPath(key.Cgroupid),
 		TCPFlags:  val.TcpFlags,
 		cgroupID:  key.Cgroupid,
 	}
@@ -762,4 +762,24 @@ func statkeyToFlowkey(k tcStatkey) tcFlowkey {
 		DstPort: k.DstPort,
 		Proto:   proto,
 	}
+}
+
+// cgroupPath resolves a row's cgroup id. TC and XDP rows only carry one
+// when tcCgroups found a v2 hierarchy to resolve it against, and there the
+// root cgroup is left out: it is where the kernel's own sockets live (TCP
+// RSTs from the per-netns control socket, IPv6 MLD), so it names no workload.
+func cgroupPath(id uint64) string {
+	if ifaceNames == nil {
+		return cGroupToPath(id)
+	}
+
+	if !tcCgroups {
+		return ""
+	}
+
+	if p := cGroupToPath(id); p != "/" {
+		return p
+	}
+
+	return ""
 }

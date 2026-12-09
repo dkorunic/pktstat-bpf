@@ -696,3 +696,39 @@ func TestAddStatsIface(t *testing.T) { //nolint:paralleltest // sets the package
 		t.Errorf("non-TC row: iface %q netns %d", e.Iface, e.Netns)
 	}
 }
+
+// TC rows leave the root cgroup out (kernel sockets live there) and carry
+// none at all when no v2 hierarchy was found.
+func TestCgroupPathTC(t *testing.T) { //nolint:paralleltest // mutates ifaceNames, tcCgroups and the cgroup cache
+	resetCgroupCacheState(t)
+
+	savedIfaces, savedTC := ifaceNames, tcCgroups
+
+	t.Cleanup(func() { ifaceNames, tcCgroups = savedIfaces, savedTC })
+
+	const nginx = "/system.slice/nginx.service"
+
+	cgroupInstall(map[uint64]string{1: "/", 42: nginx})
+
+	ifaceNames, tcCgroups = map[uint32]string{2: "eth0"}, true
+
+	if got := cgroupPath(42); got != nginx {
+		t.Errorf("cgroupPath(42) = %q", got)
+	}
+
+	if got := cgroupPath(1); got != "" {
+		t.Errorf("TC root cgroup = %q, want empty", got)
+	}
+
+	tcCgroups = false
+
+	if got := cgroupPath(42); got != "" {
+		t.Errorf("TC without v2 = %q, want empty", got)
+	}
+
+	ifaceNames = nil
+
+	if got := cgroupPath(1); got != "/" {
+		t.Errorf("KProbes root cgroup = %q, want /", got)
+	}
+}

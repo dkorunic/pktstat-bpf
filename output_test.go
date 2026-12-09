@@ -25,6 +25,9 @@ const (
 )
 
 // mkEntry constructs a minimal statEntry for outputPlain tests.
+// commField is the plain-output comm label the process-info tests look for.
+const commField = "comm: "
+
 func mkEntry(proto string, srcPort, dstPort uint16) statEntry {
 	return statEntry{
 		SrcIP:   netip.MustParseAddr(testSrcIP),
@@ -35,6 +38,44 @@ func mkEntry(proto string, srcPort, dstPort uint16) statEntry {
 		Packets: 1,
 		Bytes:   100,
 		Bitrate: 800.0,
+	}
+}
+
+func TestOutputPlainIGMP(t *testing.T) {
+	t.Parallel()
+
+	out := outputPlain([]statEntry{mkEntry(protoIGMP, 0x11, 3), mkEntry(protoIGMP, 0x30, 0)}, false)
+
+	for _, want := range []string{"type: query, v3", "type: 0x30\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+
+	b, err := json.Marshal(new(mkEntry(protoIGMP, 0x17, 2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.Contains(string(b), `"igmpType":"leave"`) || !strings.Contains(string(b), `"igmpVersion":2`) {
+		t.Errorf("IGMP JSON missing type/version: %s", b)
+	}
+}
+
+func TestFlowFilterSCTPPorts(t *testing.T) {
+	t.Parallel()
+
+	match, err := buildFlowFilter("", "36412", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !match(mkEntry(protoSCTP, 50000, 36412)) {
+		t.Error("--port did not match an SCTP row")
+	}
+
+	if match(mkEntry(protoIGMP, 36412, 0)) {
+		t.Error("--port matched IGMP, whose port slots are not ports")
 	}
 }
 
@@ -659,7 +700,7 @@ func TestOutputPlainShowProcessInfoOmitsZeroAndEmpty(t *testing.T) {
 	e := mkEntry("TCP", 12345, 80)
 	out := outputPlain([]statEntry{e}, true)
 
-	for _, mustNot := range []string{"pid: ", "comm: ", "cgroup: "} {
+	for _, mustNot := range []string{"pid: ", commField, "cgroup: "} {
 		if strings.Contains(out, mustNot) {
 			t.Errorf("unexpected %q in:\n%s", mustNot, out)
 		}
@@ -673,17 +714,18 @@ func TestOutputPlainShowProcessInfoOmitsZeroAndEmpty(t *testing.T) {
 		t.Errorf("missing pid in:\n%s", out)
 	}
 
-	for _, mustNot := range []string{"comm: ", "cgroup: "} {
+	for _, mustNot := range []string{commField, "cgroup: "} {
 		if strings.Contains(out, mustNot) {
 			t.Errorf("unexpected %q in:\n%s", mustNot, out)
 		}
 	}
 }
 
-func TestOutputPlainShowProcessInfoFalseSuppressesAll(t *testing.T) {
+func TestOutputPlainShowProcessInfoFalseSuppressesProcess(t *testing.T) {
 	t.Parallel()
 
-	// Even when fields are populated, showProcessInfo=false must hide them.
+	// showProcessInfo=false hides pid/comm even when populated. A cgroup is
+	// still shown: TC egress rows carry the sending socket's.
 	e := mkEntry("TCP", 12345, 80)
 	e.Pid = 4242
 	e.Comm = "nginx"
@@ -691,10 +733,14 @@ func TestOutputPlainShowProcessInfoFalseSuppressesAll(t *testing.T) {
 
 	out := outputPlain([]statEntry{e}, false)
 
-	for _, mustNot := range []string{"pid: ", "comm: ", "cgroup: "} {
+	for _, mustNot := range []string{"pid: ", commField} {
 		if strings.Contains(out, mustNot) {
 			t.Errorf("showProcessInfo=false leaked %q in:\n%s", mustNot, out)
 		}
+	}
+
+	if !strings.Contains(out, "cgroup: /system.slice/nginx.service") {
+		t.Errorf("cgroup missing in:\n%s", out)
 	}
 }
 
@@ -1478,6 +1524,33 @@ func TestParseFlowFilterRejects(t *testing.T) {
 	hosts := strings.Repeat("10.0.0.1,", filterMaxNets) + "10.0.0.2"
 	if _, err := parseFlowFilter(hosts, "", "", nil); !errors.Is(err, errTooManyHosts) {
 		t.Errorf("%d hosts: err = %v, want errTooManyHosts", filterMaxNets+1, err)
+	}
+}
+
+func TestParseFlowFilterPortRanges(t *testing.T) {
+	t.Parallel()
+
+	f, err := parseFlowFilter("", "53, 8000-8002 ,65535-65535", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := []uint16{53, 8000, 8001, 8002, 65535}
+	if len(f.ports) != len(want) {
+		t.Errorf("ports = %v, want %v", f.ports, want)
+	}
+
+	for _, p := range want {
+		if _, ok := f.ports[p]; !ok {
+			t.Errorf("port %d missing from %v", p, f.ports)
+		}
+	}
+
+	for _, bad := range []string{"9000-8000", "1-", "-5", "1-70000", "x"} {
+		_, err = parseFlowFilter("", bad, "", nil)
+		if err == nil {
+			t.Errorf("--port %q: want error", bad)
+		}
 	}
 }
 

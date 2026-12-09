@@ -108,6 +108,22 @@ func ospfTypeName(t uint16) string {
 	return strconv.FormatUint(uint64(t), 10)
 }
 
+// igmpTypeName names an IGMP message type (RFC 1112, 2236, 3376); the
+// version sits beside it, so queries of every version share one name.
+// Unknown types fall back to hex.
+func igmpTypeName(t uint16) string {
+	switch t {
+	case 0x11: //nolint:mnd // IGMP membership query
+		return "query"
+	case 0x12, 0x16, 0x22: //nolint:mnd // v1, v2 and v3 membership reports
+		return "report"
+	case 0x17: //nolint:mnd // v2 leave group
+		return "leave"
+	}
+
+	return "0x" + strconv.FormatUint(uint64(t), 16)
+}
+
 // arpOpNames indexes ARP/RARP opcodes 1..4 (RFC 826 / RFC 903).
 var arpOpNames = [...]string{"", "request", "reply", "rev-req", "rev-reply"}
 

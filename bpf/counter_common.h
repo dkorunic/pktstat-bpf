@@ -135,7 +135,7 @@ static __attribute__((noinline)) bool filter_match(const statkey *key) {
 
   if (filter_ports_on) {
     if (key->proto != IPPROTO_TCP && key->proto != IPPROTO_UDP &&
-        key->proto != PROTO_TCP_RETX) {
+        key->proto != IPPROTO_SCTP && key->proto != PROTO_TCP_RETX) {
       return false;
     }
     __u16 sp = key->src_port, dp = key->dst_port;
@@ -304,6 +304,51 @@ parse_ospf(void *transport, void *data_end, statkey *key) {
   __u8 *o = transport;
   key->src_port = o[1];
   key->dst_port = o[0];
+  return OK;
+}
+
+// igmp_version infers the IGMP version (RFC 3376 §7.1): reports name it in
+// the type, queries by length — 8 bytes is v1 with max-resp 0, else v2;
+// 12 or more is v3. 0 when unknown. Shared by every IGMP decoder.
+static inline __attribute__((always_inline)) __u16
+igmp_version(__u8 type, __u8 max_resp, __u32 l4_len) {
+  switch (type) {
+  case 0x11: // membership query
+    if (l4_len >= 12) {
+      return 3;
+    }
+    return max_resp == 0 ? 1 : 2;
+  case 0x12: // v1 report
+    return 1;
+  case 0x16: // v2 report
+  case 0x17: // v2 leave
+    return 2;
+  case 0x22: // v3 report
+    return 3;
+  }
+  return 0;
+}
+
+// IGMP: src_port=type, dst_port=version (as OSPF does).
+static inline __attribute__((always_inline)) int
+parse_igmp(void *transport, void *data_end, __u32 l4_len, statkey *key) {
+  if (unlikely(transport + 2 > data_end)) {
+    return NOK;
+  }
+  __u8 *g = transport;
+  key->src_port = g[0];
+  key->dst_port = igmp_version(g[0], g[1], l4_len);
+  return OK;
+}
+
+// SCTP common header: ports first, as in UDP.
+static inline __attribute__((always_inline)) int
+parse_sctp(void *transport, void *data_end, statkey *key) {
+  if (unlikely(transport + 4 > data_end)) {
+    return NOK;
+  }
+  key->src_port = bpf_ntohs(*(__be16 *)transport);
+  key->dst_port = bpf_ntohs(*(__be16 *)(transport + 2));
   return OK;
 }
 
@@ -551,6 +596,7 @@ typedef struct pkt_ctx_t {
   void *ctx; // the program's own context (skb or xdp_md), for perf output
   struct __sk_buff *skb;
   void *data;
+  __u64 cgroupid; // TC egress: the sending socket's cgroup, else 0
   __u32 netns;
   __u8 tcp_flags;
 } pkt_ctx;
@@ -1035,6 +1081,12 @@ process_ip4(pkt_ctx *pc, struct iphdr *ip4, void *data_end,
     CASE_PARSE(IPPROTO_AH, parse_ah)
     CASE_PARSE(IPPROTO_GRE, parse_gre)
     CASE_PARSE(IPPROTO_OSPF, parse_ospf)
+    CASE_PARSE(IPPROTO_SCTP, parse_sctp)
+  case IPPROTO_IGMP:
+    if (parse_igmp(transport, data_end, l4_len, key) != OK) {
+      return NOK;
+    }
+    break;
   }
 
   if (unlikely(frag_off & IP4_MF)) {
@@ -1149,6 +1201,7 @@ process_ip6(pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
     CASE_PARSE(IPPROTO_AH, parse_ah)
     CASE_PARSE(IPPROTO_GRE, parse_gre)
     CASE_PARSE(IPPROTO_OSPF, parse_ospf)
+    CASE_PARSE(IPPROTO_SCTP, parse_sctp)
   }
 
   if (unlikely(first_frag)) {
@@ -1301,6 +1354,7 @@ process_eth(pkt_ctx *pc, void *data_end, __u64 pkt_len, __u8 dir) {
     return;
   }
 
+  key.cgroupid = pc->cgroupid;
   key.dir = dir;
   update_val_flags(&key, pkt_len, pc->tcp_flags);
 
@@ -1317,9 +1371,15 @@ tc_process_packet(struct __sk_buff *skb, __u8 dir) {
   }
 
   // The key's netns slot carries the interface index in TC/XDP.
+  //
+  // Egress packets a local socket sent carry its cgroup (the socket's, not
+  // the current task's, so softirq retransmits and ACKs stay right; 0 with
+  // no socket). Not ingress: after a veth crossing skb->sk can still be
+  // the *sender's* socket, in another container.
   pkt_ctx pc = {.ctx = skb,
                 .skb = skb,
                 .data = (void *)(long)skb->data,
+                .cgroupid = dir == DIR_OUT ? bpf_skb_cgroup_id(skb) : 0,
                 .netns = skb->ifindex};
   void *data_end = (void *)(long)skb->data_end;
 
@@ -1520,11 +1580,11 @@ process_icmp6(struct sk_buff *skb, statkey *key, pid_t pid) {
 }
 
 // decode_l4_meta fills the port slots from the first bytes of an ESP/AH/GRE/
-// OSPF header, read from kernel memory into `b`. Same encoding as parse_esp /
+// OSPF/IGMP header, read from kernel memory into `b`. Same encoding as parse_esp /
 // parse_ah / parse_gre / parse_ospf use on the direct-packet-access path, so
 // both paths produce identical keys — keep them in step.
 static inline __attribute__((always_inline)) void
-decode_l4_meta(const __u8 *b, __u8 ip_proto, statkey *key) {
+decode_l4_meta(const __u8 *b, __u8 ip_proto, __u32 l4_len, statkey *key) {
   switch (ip_proto) {
   case IPPROTO_ESP: // SPI at 0, split high/low 16 bits
     key->src_port = ((__u16)b[0] << 8) | b[1];
@@ -1541,6 +1601,10 @@ decode_l4_meta(const __u8 *b, __u8 ip_proto, statkey *key) {
   case IPPROTO_OSPF: // src_port=type, dst_port=version
     key->src_port = b[1];
     key->dst_port = b[0];
+    break;
+  case IPPROTO_IGMP: // src_port=type, dst_port=version, as parse_igmp
+    key->src_port = b[0];
+    key->dst_port = igmp_version(b[0], b[1], l4_len);
     break;
   case IPPROTO_ICMP:   // src_port=type, dst_port=code, as in process_ip4
   case IPPROTO_ICMPV6: // and process_ip6
@@ -1598,7 +1662,8 @@ static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
 
     if (icmp_only ? ip_proto != IPPROTO_ICMP
                   : (ip_proto != IPPROTO_ESP && ip_proto != IPPROTO_AH &&
-                     ip_proto != IPPROTO_GRE && ip_proto != IPPROTO_OSPF)) {
+                     ip_proto != IPPROTO_GRE && ip_proto != IPPROTO_OSPF &&
+                     ip_proto != IPPROTO_IGMP)) {
       return 0;
     }
 
@@ -1685,7 +1750,7 @@ static __attribute__((noinline)) size_t process_l4_skb(struct sk_buff *skb,
   if (!non_first_frag && l4_off + 8 <= tail) {
     __u8 l4[8];
     if (bpf_probe_read_kernel(l4, sizeof(l4), head + l4_off) == 0) {
-      decode_l4_meta(l4, ip_proto, key);
+      decode_l4_meta(l4, ip_proto, (__u32)ip_payload_len, key);
     }
   }
 

@@ -95,7 +95,7 @@ func parseFlags() {
 		"exit with status 2 if the aggregate packet rate exceeds this threshold, e.g. 50k (implies --aggregate)")
 
 	filterHost = fs.StringLong("host", "", "only show flows whose source or destination is in these comma-separated IPs/CIDRs")
-	filterPort = fs.StringLong("port", "", "only show TCP/UDP flows whose source or destination port is in this comma-separated list")
+	filterPort = fs.StringLong("port", "", "only show TCP/UDP/SCTP flows whose source or destination port is in this comma-separated list of ports and ranges (e.g. 53,8000-8100)")
 	filterProto = fs.StringLong("proto", "", "only show flows of these comma-separated protocols, e.g. tcp,udp,icmpv4")
 	filterNetns = fs.StringLong("netns", "",
 		"only count these comma-separated network namespaces: /run/netns names, inode numbers or "+
