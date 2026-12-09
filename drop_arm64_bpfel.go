@@ -13,6 +13,19 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type dropDnsCopy struct {
+	_  structs.HostLayout
+	Ev struct {
+		_    structs.HostLayout
+		Off  uint32
+		Len  uint16
+		Kind uint8
+		Pad  uint8
+		Fk   dropFlowkey
+	}
+	Msg [2048]uint8
+}
+
 type dropDnsinfo struct {
 	_            structs.HostLayout
 	LatencySumNs uint64
@@ -133,8 +146,39 @@ type dropStatvalue struct {
 	Packets  uint64
 	Bytes    uint64
 	TcpFlags uint8
-	Pad      [3]uint8
+	TtlMin   uint8
+	TtlMax   uint8
+	Ipmeta   uint8
 	LastSeen uint32
+}
+
+type dropTunnelScratchT struct {
+	_   structs.HostLayout
+	Fk  dropFlowkey
+	Ti  dropTunnelinfo
+	Buf [40]uint8
+}
+
+type dropTunnelinfo struct {
+	_     structs.HostLayout
+	Srcip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Dstip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	SrcPort uint16
+	DstPort uint16
+	Proto   uint8
+	Vni     [3]uint8
 }
 
 // Names of all BPF objects in the ELF.
@@ -143,16 +187,20 @@ type dropStatvalue struct {
 const (
 	dropMapDnsEvents      = "dns_events"
 	dropMapDnsPending     = "dns_pending"
+	dropMapDnsScratch     = "dns_scratch"
 	dropMapFlowAppProto   = "flow_app_proto"
 	dropMapFlowDns        = "flow_dns"
 	dropMapFlowFirst      = "flow_first"
 	dropMapFlowRtt        = "flow_rtt"
+	dropMapFlowTunnel     = "flow_tunnel"
 	dropMapFragPorts      = "frag_ports"
 	dropMapPktCount       = "pkt_count"
 	dropMapTotalCount     = "total_count"
+	dropMapTunnelScratch  = "tunnel_scratch"
 	dropProgKfreeSkb      = "kfree_skb"
 	dropVarAggregateOnly  = "aggregate_only"
 	dropVarArpEnabled     = "arp_enabled"
+	dropVarExtEnabled     = "ext_enabled"
 	dropVarFilterEnabled  = "filter_enabled"
 	dropVarFilterMark     = "filter_mark"
 	dropVarFilterMarkMask = "filter_mark_mask"
@@ -165,6 +213,7 @@ const (
 	dropVarFilterProtos   = "filter_protos"
 	dropVarFilterProtosOn = "filter_protos_on"
 	dropVarResolveEnabled = "resolve_enabled"
+	dropVarTlsEnabled     = "tls_enabled"
 )
 
 // loadDrop returns the embedded CollectionSpec for drop.
@@ -216,15 +265,18 @@ type dropProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type dropMapSpecs struct {
-	DnsEvents    *ebpf.MapSpec `ebpf:"dns_events"`
-	DnsPending   *ebpf.MapSpec `ebpf:"dns_pending"`
-	FlowAppProto *ebpf.MapSpec `ebpf:"flow_app_proto"`
-	FlowDns      *ebpf.MapSpec `ebpf:"flow_dns"`
-	FlowFirst    *ebpf.MapSpec `ebpf:"flow_first"`
-	FlowRtt      *ebpf.MapSpec `ebpf:"flow_rtt"`
-	FragPorts    *ebpf.MapSpec `ebpf:"frag_ports"`
-	PktCount     *ebpf.MapSpec `ebpf:"pkt_count"`
-	TotalCount   *ebpf.MapSpec `ebpf:"total_count"`
+	DnsEvents     *ebpf.MapSpec `ebpf:"dns_events"`
+	DnsPending    *ebpf.MapSpec `ebpf:"dns_pending"`
+	DnsScratch    *ebpf.MapSpec `ebpf:"dns_scratch"`
+	FlowAppProto  *ebpf.MapSpec `ebpf:"flow_app_proto"`
+	FlowDns       *ebpf.MapSpec `ebpf:"flow_dns"`
+	FlowFirst     *ebpf.MapSpec `ebpf:"flow_first"`
+	FlowRtt       *ebpf.MapSpec `ebpf:"flow_rtt"`
+	FlowTunnel    *ebpf.MapSpec `ebpf:"flow_tunnel"`
+	FragPorts     *ebpf.MapSpec `ebpf:"frag_ports"`
+	PktCount      *ebpf.MapSpec `ebpf:"pkt_count"`
+	TotalCount    *ebpf.MapSpec `ebpf:"total_count"`
+	TunnelScratch *ebpf.MapSpec `ebpf:"tunnel_scratch"`
 }
 
 // dropVariableSpecs contains global variables before they are loaded into the kernel.
@@ -233,6 +285,7 @@ type dropMapSpecs struct {
 type dropVariableSpecs struct {
 	AggregateOnly  *ebpf.VariableSpec `ebpf:"aggregate_only"`
 	ArpEnabled     *ebpf.VariableSpec `ebpf:"arp_enabled"`
+	ExtEnabled     *ebpf.VariableSpec `ebpf:"ext_enabled"`
 	FilterEnabled  *ebpf.VariableSpec `ebpf:"filter_enabled"`
 	FilterMark     *ebpf.VariableSpec `ebpf:"filter_mark"`
 	FilterMarkMask *ebpf.VariableSpec `ebpf:"filter_mark_mask"`
@@ -245,6 +298,7 @@ type dropVariableSpecs struct {
 	FilterProtos   *ebpf.VariableSpec `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.VariableSpec `ebpf:"filter_protos_on"`
 	ResolveEnabled *ebpf.VariableSpec `ebpf:"resolve_enabled"`
+	TlsEnabled     *ebpf.VariableSpec `ebpf:"tls_enabled"`
 }
 
 // dropObjects contains all objects after they have been loaded into the kernel.
@@ -267,28 +321,34 @@ func (o *dropObjects) Close() error {
 //
 // It can be passed to loadDropObjects or ebpf.CollectionSpec.LoadAndAssign.
 type dropMaps struct {
-	DnsEvents    *ebpf.Map `ebpf:"dns_events"`
-	DnsPending   *ebpf.Map `ebpf:"dns_pending"`
-	FlowAppProto *ebpf.Map `ebpf:"flow_app_proto"`
-	FlowDns      *ebpf.Map `ebpf:"flow_dns"`
-	FlowFirst    *ebpf.Map `ebpf:"flow_first"`
-	FlowRtt      *ebpf.Map `ebpf:"flow_rtt"`
-	FragPorts    *ebpf.Map `ebpf:"frag_ports"`
-	PktCount     *ebpf.Map `ebpf:"pkt_count"`
-	TotalCount   *ebpf.Map `ebpf:"total_count"`
+	DnsEvents     *ebpf.Map `ebpf:"dns_events"`
+	DnsPending    *ebpf.Map `ebpf:"dns_pending"`
+	DnsScratch    *ebpf.Map `ebpf:"dns_scratch"`
+	FlowAppProto  *ebpf.Map `ebpf:"flow_app_proto"`
+	FlowDns       *ebpf.Map `ebpf:"flow_dns"`
+	FlowFirst     *ebpf.Map `ebpf:"flow_first"`
+	FlowRtt       *ebpf.Map `ebpf:"flow_rtt"`
+	FlowTunnel    *ebpf.Map `ebpf:"flow_tunnel"`
+	FragPorts     *ebpf.Map `ebpf:"frag_ports"`
+	PktCount      *ebpf.Map `ebpf:"pkt_count"`
+	TotalCount    *ebpf.Map `ebpf:"total_count"`
+	TunnelScratch *ebpf.Map `ebpf:"tunnel_scratch"`
 }
 
 func (m *dropMaps) Close() error {
 	return _DropClose(
 		m.DnsEvents,
 		m.DnsPending,
+		m.DnsScratch,
 		m.FlowAppProto,
 		m.FlowDns,
 		m.FlowFirst,
 		m.FlowRtt,
+		m.FlowTunnel,
 		m.FragPorts,
 		m.PktCount,
 		m.TotalCount,
+		m.TunnelScratch,
 	)
 }
 
@@ -298,6 +358,7 @@ func (m *dropMaps) Close() error {
 type dropVariables struct {
 	AggregateOnly  *ebpf.Variable `ebpf:"aggregate_only"`
 	ArpEnabled     *ebpf.Variable `ebpf:"arp_enabled"`
+	ExtEnabled     *ebpf.Variable `ebpf:"ext_enabled"`
 	FilterEnabled  *ebpf.Variable `ebpf:"filter_enabled"`
 	FilterMark     *ebpf.Variable `ebpf:"filter_mark"`
 	FilterMarkMask *ebpf.Variable `ebpf:"filter_mark_mask"`
@@ -310,6 +371,7 @@ type dropVariables struct {
 	FilterProtos   *ebpf.Variable `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.Variable `ebpf:"filter_protos_on"`
 	ResolveEnabled *ebpf.Variable `ebpf:"resolve_enabled"`
+	TlsEnabled     *ebpf.Variable `ebpf:"tls_enabled"`
 }
 
 // dropPrograms contains all programs after they have been loaded into the kernel.

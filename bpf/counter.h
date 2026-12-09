@@ -101,6 +101,12 @@
 #define APP_PROTO_DNP3      11
 #define APP_PROTO_OPCUA     12
 #define APP_PROTO_IEC104    13
+#define APP_PROTO_MYSQL     14
+#define APP_PROTO_REDIS     15
+#define APP_PROTO_KAFKA     16
+#define APP_PROTO_MONGODB   17
+#define APP_PROTO_SMB       18
+#define APP_PROTO_KERBEROS  19
 
 // L4 payload peek size; 12 covers QUIC version + HTTP/TLS 5-byte disambig.
 #define L7_PEEK_LEN 12
@@ -118,10 +124,15 @@
 // it (extension order is randomised by some clients) can fall past the cut.
 #define TLS_HELLO_MAX 2048
 #define TLS_HS_CLIENT_HELLO 1
+#define TLS_HS_SERVER_HELLO 2
+
+// Tunnels whose inner 5-tuple is recorded in flow_tunnel (packet modes).
+#define VXLAN_PORT 4789
+#define GENEVE_PORT 6081
 
 // dns_event.kind: what the copied bytes are.
 #define NAME_EV_DNS 0 // a DNS response message
-#define NAME_EV_TLS 1 // a TLS record holding a ClientHello
+#define NAME_EV_TLS 1 // a TLS record holding a ClientHello or ServerHello
 
 // RTTs above this (µs) are discarded as junk rather than annotated.
 #define RTT_MAX_US (60 * 1000000U)

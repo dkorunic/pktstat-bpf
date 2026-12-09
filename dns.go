@@ -36,7 +36,7 @@ const (
 	dnsPtrLen     = 2
 	dnsPtrMask    = 0x3FFF // offset bits of a compression pointer
 	hostCacheMax  = 1 << 16
-	dnsEventMeta  = 24 // dns_event: off u32, len u16, kind u8, pad, addr[16]
+	dnsEventMeta  = 48 // dns_event: off u32, len u16, kind u8, pad, flowkey (40)
 	nameEvDNS     = 0  // NAME_EV_DNS
 	nameEvTLS     = 1  // NAME_EV_TLS
 	dnsReadBackof = 10 * time.Millisecond
@@ -190,22 +190,30 @@ func dnsName(msg []byte, off int) (string, int, bool) {
 	return "", 0, false
 }
 
-// dnsEvent decodes a dns_events sample: a dns_event (off, len, kind, addr)
-// followed by bytes holding the message at off. addr is the server a TLS
-// ClientHello went to; zero for DNS.
-func dnsEvent(raw []byte) (uint8, netip.Addr, []byte) {
+// dnsEvent decodes a dns_events sample: a dns_event (off, len, kind, fk)
+// followed by bytes holding the message at off. fk is the flow a TLS hello
+// was seen on, oriented as the packet carrying it; zero for DNS.
+func dnsEvent(raw []byte) (uint8, tcFlowkey, []byte) {
+	var fk tcFlowkey
+
 	if len(raw) < dnsEventMeta {
-		return 0, netip.Addr{}, nil
+		return 0, fk, nil
 	}
 
 	off, n := binary.NativeEndian.Uint32(raw), uint32(binary.NativeEndian.Uint16(raw[4:]))
 	data := raw[dnsEventMeta:]
 
 	if uint64(off)+uint64(n) > uint64(len(data)) {
-		return 0, netip.Addr{}, nil
+		return 0, fk, nil
 	}
 
-	return raw[6], netip.AddrFrom16([16]byte(raw[8:24])).Unmap(), data[off : off+n]
+	fk.Srcip.In6U.U6Addr8 = [16]byte(raw[8:24])
+	fk.Dstip.In6U.U6Addr8 = [16]byte(raw[24:40])
+	fk.SrcPort = binary.NativeEndian.Uint16(raw[40:])
+	fk.DstPort = binary.NativeEndian.Uint16(raw[42:])
+	fk.Proto = raw[44]
+
+	return raw[6], fk, data[off : off+n]
 }
 
 // TLS ClientHello layout constants (RFC 8446 §4.1.2).
@@ -308,9 +316,11 @@ func sniHostName(ext []byte) string {
 	return ""
 }
 
-// learnName feeds one dns_events sample into hostNames.
+// learnName feeds one dns_events sample into hostNames, or for a
+// ServerHello into tlsFlows. The BPF side only sends what was asked for
+// (resolve_enabled, tls_enabled).
 func learnName(raw []byte) {
-	kind, addr, msg := dnsEvent(raw)
+	kind, fk, msg := dnsEvent(raw)
 
 	switch kind {
 	case nameEvDNS:
@@ -318,6 +328,16 @@ func learnName(raw []byte) {
 			hostNames.put(name, addrs)
 		}
 	case nameEvTLS:
+		if len(msg) > tlsRecordHdr && msg[tlsRecordHdr] == tlsServerHello {
+			if ti, ok := parseServerHello(msg); ok {
+				tlsFlows.put(fk, ti)
+			}
+
+			return
+		}
+
+		// A ClientHello names the server it was sent to.
+		addr := bytesToAddr(fk.Dstip.In6U.U6Addr8)
 		if name := tlsSNI(msg); name != "" && addr.IsValid() && !addr.IsUnspecified() {
 			hostNames.put(name, []netip.Addr{addr})
 		}
@@ -329,13 +349,13 @@ func learnName(raw []byte) {
 // answers to read (m nil), it does nothing. Failing to start only loses
 // the names.
 func startResolver(m *ebpf.Map) func() {
-	if !resolving || m == nil {
+	if (!resolving && !tlsInfoOn) || m == nil {
 		return func() {}
 	}
 
 	rd, err := perf.NewReader(m, PerfBufferPages*os.Getpagesize())
 	if err != nil {
-		log.Printf("Warning: --resolve disabled, opening the DNS event buffer failed: %v", err)
+		log.Printf("Warning: --resolve/--tls disabled, opening the event buffer failed: %v", err)
 
 		return func() {}
 	}
@@ -362,7 +382,7 @@ func startResolver(m *ebpf.Map) func() {
 		_ = rd.Close()
 
 		if n := namesLost.Load(); n > 0 {
-			log.Printf("Warning: --resolve lost %d DNS/TLS events to a full perf buffer; some hosts are unnamed", n)
+			log.Printf("Warning: lost %d DNS/TLS events to a full perf buffer; some hosts are unnamed or TLS flows undecoded", n)
 		}
 	}
 }

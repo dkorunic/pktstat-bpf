@@ -38,15 +38,33 @@ var sniffSeeds = [][]byte{
 	{'M', 'S', 'G', 'C', 0x6E, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00},
 	{0x68, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x64, 0x01, 0x06, 0x00, 0x01, 0x00},
 	{0x68, 0x12, 0x02, 0x00, 0x04, 0x00, 0x0D, 0x01, 0x2F, 0x00, 0x01, 0x00},
+	{0x4A, 0x00, 0x00, 0x00, 0x0A, '8', '.', '0', '.', '3', '6', 0x00},       // MySQL greeting
+	{'*', '3', '\r', '\n', '$', '3', '\r', '\n', 'S', 'E', 'T', '\r'},        // Redis
+	{'*', '1', '2', '\r', '\n', '$', '4', '\r', '\n', 'H', 'S', 'E'},         // Redis, n >= 10
+	{0x00, 0x00, 0x00, 0x1C, 0x00, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01}, // Kafka ApiVersions
+	{0x00, 0x00, 0x00, 0x30, 0x00, 0x03, 0x00, 0x09, 0x7A, 0x1B, 0x2C, 0x3D}, // Kafka Metadata
+	{0x3D, 0x01, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, // MongoDB
+	{0x00, 0x00, 0x00, 0x66, 0xFE, 'S', 'M', 'B', 0x40, 0x00, 0x01, 0x00},    // SMB2
+	{0x00, 0x00, 0x00, 0xC8, 0x6A, 0x81, 0xC5, 0x30, 0x81, 0xC2, 0xA1, 0x03}, // Kerberos TCP
+	{0x6A, 0x81, 0xC5, 0x30, 0x81, 0xC2, 0xA1, 0x03, 0x02, 0x01, 0x05, 0xA2}, // Kerberos UDP
+}
+
+// sniffSeedLen is the payload length each seed declares (what its length
+// field matches), so the length-checked signatures are reached at all.
+func sniffSeedLen(seed []byte) []uint32 {
+	be := uint32(seed[0])<<24 | uint32(seed[1])<<16 | uint32(seed[2])<<8 | uint32(seed[3])
+	le := uint32(seed[0]) | uint32(seed[1])<<8 | uint32(seed[2])<<16 | uint32(seed[3])<<24
+
+	return []uint32{0, be + 4, le, le&0xFFFFFF + 4, derTotalGo(seed[1:]) + 1}
 }
 
 // sniffCompare fails t if the Go mirror and the C sniffer disagree on in.
-func sniffCompare(t *testing.T, in []byte, l4 uint8) {
+func sniffCompare(t *testing.T, in []byte, l4 uint8, l7len uint32) {
 	t.Helper()
 
-	if goRes, cRes := sniffAppProtoGo(in, l4), sniffc.Sniff(in, l4); goRes != cRes {
-		t.Fatalf("sniffer drift on % x (l4 %d): Go %d (%s), C %d (%s)",
-			in, l4, goRes, appProtoToString(goRes), cRes, appProtoToString(cRes))
+	if goRes, cRes := sniffAppProtoLenGo(in, l4, l7len), sniffc.Sniff(in, l4, l7len); goRes != cRes {
+		t.Fatalf("sniffer drift on % x (l4 %d, l7len %d): Go %d (%s), C %d (%s)",
+			in, l4, l7len, goRes, appProtoToString(goRes), cRes, appProtoToString(cRes))
 	}
 }
 
@@ -60,7 +78,12 @@ func TestSniffAppProtoMatchesC(t *testing.T) {
 	buf := make([]byte, sniffc.PeekLen)
 
 	for range 300_000 {
-		copy(buf, sniffSeeds[rng.IntN(len(sniffSeeds))])
+		seed := sniffSeeds[rng.IntN(len(sniffSeeds))]
+		copy(buf, seed)
+
+		// One of the lengths the seed's own fields declare, sometimes ±1.
+		lens := sniffSeedLen(seed)
+		l7len := lens[rng.IntN(len(lens))] + rng.Uint32N(3) - 1
 
 		for range rng.IntN(3) {
 			i := rng.IntN(len(buf))
@@ -85,7 +108,7 @@ func TestSniffAppProtoMatchesC(t *testing.T) {
 			n = rng.IntN(sniffc.PeekLen + 1)
 		}
 
-		sniffCompare(t, buf[:n], l4)
+		sniffCompare(t, buf[:n], l4, l7len)
 	}
 }
 
@@ -111,11 +134,13 @@ func TestDNP3CRCMatchesC(t *testing.T) {
 
 func FuzzSniffAppProtoMatchesC(f *testing.F) {
 	for _, p := range sniffSeeds {
-		f.Add(p, ipprotoTCP)
-		f.Add(p, ipprotoUDP)
+		for _, n := range sniffSeedLen(p) {
+			f.Add(p, ipprotoTCP, n)
+			f.Add(p, ipprotoUDP, n)
+		}
 	}
 
-	f.Fuzz(func(t *testing.T, in []byte, l4 uint8) {
-		sniffCompare(t, in[:min(len(in), sniffc.PeekLen)], l4)
+	f.Fuzz(func(t *testing.T, in []byte, l4 uint8, l7len uint32) {
+		sniffCompare(t, in[:min(len(in), sniffc.PeekLen)], l4, l7len)
 	})
 }

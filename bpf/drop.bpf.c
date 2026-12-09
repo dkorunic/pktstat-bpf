@@ -150,7 +150,7 @@ int kfree_skb(struct trace_event_raw_kfree_skb *ctx) {
   key.pid = (pid_t)reason; // see statkey: pid carries the reason here
   key.netns = skb_netns(skb);
 
-  update_val_flags(&key, BPF_CORE_READ(skb, len), tcp_flags);
+  update_val_flags(&key, BPF_CORE_READ(skb, len), tcp_flags, 0, 0);
 
   return 0;
 }

@@ -68,13 +68,16 @@ func TestDNSEvent(t *testing.T) {
 	binary.NativeEndian.PutUint32(raw, 14) // Ethernet header precedes the message
 	binary.NativeEndian.PutUint16(raw[4:], 4)
 	raw[6] = nameEvTLS
-	copy(raw[8:], netip.MustParseAddr("::ffff:192.0.2.9").AsSlice())
+	copy(raw[24:], netip.MustParseAddr("::ffff:192.0.2.9").AsSlice()) // fk.dstip
+	binary.NativeEndian.PutUint16(raw[42:], 443)                      // fk.dst_port
+	raw[44] = protoTCPNum
 	raw = append(raw, make([]byte, 14)...)
 	raw = append(raw, 1, 2, 3, 4, 0, 0) // message, then perf alignment padding
 
-	kind, addr, msg := dnsEvent(raw)
-	if kind != nameEvTLS || addr != netip.MustParseAddr("192.0.2.9") || !slices.Equal(msg, []byte{1, 2, 3, 4}) {
-		t.Errorf("dnsEvent = %d %v %v", kind, addr, msg)
+	kind, fk, msg := dnsEvent(raw)
+	if kind != nameEvTLS || bytesToAddr(fk.Dstip.In6U.U6Addr8) != netip.MustParseAddr("192.0.2.9") ||
+		fk.DstPort != 443 || fk.Proto != protoTCPNum || !slices.Equal(msg, []byte{1, 2, 3, 4}) {
+		t.Errorf("dnsEvent = %d %+v %v", kind, fk, msg)
 	}
 
 	binary.NativeEndian.PutUint16(raw[4:], 100) // claims more than was sent
@@ -159,7 +162,7 @@ func TestLearnNameTLS(t *testing.T) { //nolint:paralleltest // uses the package-
 	copy(raw[dnsEventMeta:], hello)
 	binary.NativeEndian.PutUint16(raw[4:], uint16(len(hello))) //nolint:gosec // test record
 	raw[6] = nameEvTLS
-	copy(raw[8:], netip.MustParseAddr("::ffff:198.51.100.4").AsSlice())
+	copy(raw[24:], netip.MustParseAddr("::ffff:198.51.100.4").AsSlice()) // fk.dstip: the server
 	learnName(raw)
 
 	if got := hostNames.get(netip.MustParseAddr("198.51.100.4")); got != "sni.example.test" {

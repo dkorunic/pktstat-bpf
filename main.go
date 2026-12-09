@@ -59,7 +59,7 @@ func main() {
 //
 // Returns the process exit code: 0 normally, exitThresholdExceeded when
 // --exit-over is tripped, or 1 when the counters could not be read.
-func run() int {
+func run() int { //nolint:maintidx // the mode switch: each case wires one object's maps
 	parseFlags()
 
 	// Remove resource limits for kernels <5.11
@@ -93,7 +93,7 @@ func run() int {
 	case *useDrops:
 		dropSpec := loadAndPatchSpec("drop", loadDrop, 0)
 
-		shrinkUnusedMaps(dropSpec, "flow_app_proto", "flow_rtt", "flow_dns", "dns_pending")
+		shrinkUnusedMaps(dropSpec, "flow_app_proto", "flow_rtt", "flow_dns", "dns_pending", "flow_tunnel")
 
 		var objsDrop dropObjects
 		if err := dropSpec.LoadAndAssign(&objsDrop, nil); err != nil {
@@ -122,7 +122,7 @@ func run() int {
 		compat := applyCgroupCompat(cgroupSkbSpec)
 
 		var objsCgroupSkb cgroupSkbObjects
-		if err := cgroupSkbSpec.LoadAndAssign(&objsCgroupSkb, nil); err != nil {
+		if err := loadPacketObjects("CGroupSKB", cgroupSkbSpec, &objsCgroupSkb); err != nil {
 			log.Fatalf("Error loading CGroupSKB eBPF objects: %v", err)
 		}
 
@@ -136,6 +136,7 @@ func run() int {
 		flowFirstMap = objsCgroupSkb.FlowFirst
 		flowRTTMap = objsCgroupSkb.FlowRtt
 		flowDNSMap = objsCgroupSkb.FlowDns
+		flowTunnelMap = objsCgroupSkb.FlowTunnel
 		dnsEvents = objsCgroupSkb.DnsEvents
 
 		cgroupSpec := loadAndPatchSpec("cgroup", loadCgroup, cgroupFsMagic)
@@ -170,6 +171,7 @@ func run() int {
 		}
 
 		kprobeSpec := loadAndPatchSpec("KProbe", loadKprobe, cgroupFsMagic)
+		shrinkUnusedMaps(kprobeSpec, "flow_tunnel") // sockets, not packets
 
 		var objsKprobe kprobeObjects
 		if err := kprobeSpec.LoadAndAssign(&objsKprobe, nil); err != nil {
@@ -224,7 +226,7 @@ func run() int {
 		shrinkUnusedMaps(xdpSpec, "flow_rtt") // no socket under XDP
 
 		var objsXDP xdpObjects
-		if err := xdpSpec.LoadAndAssign(&objsXDP, nil); err != nil {
+		if err := loadPacketObjects("XDP", xdpSpec, &objsXDP); err != nil {
 			log.Fatalf("Error loading XDP eBPF objects: %v", err)
 		}
 
@@ -237,6 +239,7 @@ func run() int {
 		totalCount = objsXDP.TotalCount
 		flowFirstMap = objsXDP.FlowFirst
 		flowDNSMap = objsXDP.FlowDns
+		flowTunnelMap = objsXDP.FlowTunnel
 		dnsEvents = objsXDP.DnsEvents
 
 		setIfaceNames(ifaces)
@@ -249,7 +252,7 @@ func run() int {
 		tcSpec := loadAndPatchSpec("TC", loadTc, 0)
 
 		var objsTC tcObjects
-		if err := tcSpec.LoadAndAssign(&objsTC, nil); err != nil {
+		if err := loadPacketObjects("TC", tcSpec, &objsTC); err != nil {
 			log.Fatalf("Error loading TC eBPF objects: %v", err)
 		}
 
@@ -263,6 +266,7 @@ func run() int {
 		flowFirstMap = objsTC.FlowFirst
 		flowRTTMap = objsTC.FlowRtt
 		flowDNSMap = objsTC.FlowDns
+		flowTunnelMap = objsTC.FlowTunnel
 		dnsEvents = objsTC.DnsEvents
 
 		setIfaceNames(ifaces)
@@ -715,8 +719,22 @@ func loadAndPatchSpec(name string, loader func() (*ebpf.CollectionSpec, error),
 	applyFlowFilter(spec)
 	applyMarkFilter(spec)
 	applyResolve(spec)
+	applyTLS(spec)
 
 	return spec
+}
+
+// applyTLS turns on the ServerHello copy (tls_enabled) for --tls.
+func applyTLS(spec *ebpf.CollectionSpec) {
+	if !tlsInfoOn {
+		return
+	}
+
+	if v, ok := spec.Variables["tls_enabled"]; ok && v != nil {
+		if err := v.Set(uint8(1)); err != nil {
+			log.Printf("Warning: --tls disabled: %v", err)
+		}
+	}
 }
 
 // applyResolve turns on the DNS answer copy (resolve_enabled) for --resolve.
@@ -777,7 +795,7 @@ func applyMaxEntries(spec *ebpf.CollectionSpec) {
 		return
 	}
 
-	for _, name := range [...]string{"pkt_count", "sock_info", "flow_app_proto", "flow_rtt", "flow_dns", "nat_xlat", "conn_fail", "flow_first", "flow_role", "flow_connect"} {
+	for _, name := range [...]string{"pkt_count", "sock_info", "flow_app_proto", "flow_rtt", "flow_dns", "nat_xlat", "conn_fail", "flow_first", "flow_role", "flow_connect", "flow_tunnel"} {
 		if m, ok := spec.Maps[name]; ok && m != nil {
 			m.MaxEntries = uint32(*maxEntries) //nolint:gosec // bounded to MaxUint32 in parseFlags
 		}

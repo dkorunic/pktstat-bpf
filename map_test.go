@@ -8,6 +8,7 @@ package main
 import (
 	"math"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 )
@@ -757,5 +758,61 @@ func TestCgroupPathTC(t *testing.T) { //nolint:paralleltest // mutates ifaceName
 
 	if got := cgroupPath(1); got != "/" {
 		t.Errorf("KProbes root cgroup = %q, want /", got)
+	}
+}
+
+// TTL min ignores CPUs that never saw an IP header (0), max and the IP
+// marks merge across all of them.
+func TestSumPerCPUValueIPMeta(t *testing.T) {
+	t.Parallel()
+
+	got := sumPerCPUValue([]tcStatvalue{
+		{Packets: 1, TtlMin: 0, TtlMax: 0},
+		{Packets: 1, TtlMin: 57, TtlMax: 58, Ipmeta: 46},
+		{Packets: 1, TtlMin: 52, TtlMax: 57, Ipmeta: bpfIPMetaECT},
+	})
+	if got.TtlMin != 52 || got.TtlMax != 58 || got.Ipmeta != 46|bpfIPMetaECT {
+		t.Errorf("got ttl %d-%d ipmeta %#x", got.TtlMin, got.TtlMax, got.Ipmeta)
+	}
+
+	e := addStats(nil, mkTcStatkey(netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2"), 1, 2, protoTCPNum), got, nil, 1.0)[0]
+	if e.TTLMin != 52 || e.TTLMax != 58 || e.DSCP != 46 || e.ECN != ecnName(bpfIPMetaECT) {
+		t.Errorf("row: ttl %d-%d dscp %d ecn %q", e.TTLMin, e.TTLMax, e.DSCP, e.ECN)
+	}
+
+	if ecnName(bpfIPMetaECT|bpfIPMetaCE) != "CE" || ecnName(0) != "" {
+		t.Error("ecnName")
+	}
+}
+
+// flow_tunnel is keyed by the outer flow as the BPF side saw it; each
+// direction of an overlay flow records its own.
+func TestAnnotateTunnel(t *testing.T) { //nolint:paralleltest // sets the package-level tunnelSnap
+	vtep1, vtep2 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+
+	saved := tunnelSnap.m
+	t.Cleanup(func() { tunnelSnap.m = saved })
+
+	var ti tcTunnelinfo
+	ti.Srcip.In6U.U6Addr8 = netip.MustParseAddr("::ffff:10.244.1.5").As16()
+	ti.Dstip.In6U.U6Addr8 = netip.MustParseAddr("::ffff:10.244.2.7").As16()
+	ti.SrcPort, ti.DstPort, ti.Proto, ti.Vni = 51000, 443, protoTCPNum, [3]uint8{0, 0x10, 0x01}
+
+	tunnelSnap.m = map[tcFlowkey]tcTunnelinfo{mkTcFlowkey(vtep1, vtep2, 40000, 4789, protoUDPNum): ti}
+
+	val := tcStatvalue{Packets: 1, Bytes: 100}
+
+	e := addStats(nil, mkTcStatkey(vtep1, vtep2, 40000, 4789, protoUDPNum), val, nil, 1.0)[0]
+	if e.InnerSrcIP != netip.MustParseAddr("10.244.1.5") || e.InnerDstPort != 443 || e.InnerProto != "TCP" || e.VNI != 4097 {
+		t.Errorf("inner %v:%d -> %v:%d %s vni %d", e.InnerSrcIP, e.InnerSrcPort, e.InnerDstIP, e.InnerDstPort, e.InnerProto, e.VNI)
+	}
+
+	out := outputPlain([]statEntry{e}, false)
+	if !strings.Contains(out, "inner: 10.244.1.5:51000 -> 10.244.2.7:443 TCP, vni: 4097") {
+		t.Errorf("plain output: %s", out)
+	}
+
+	if e := addStats(nil, mkTcStatkey(vtep2, vtep1, 4789, 40000, protoUDPNum), val, nil, 1.0)[0]; e.InnerSrcIP.IsValid() {
+		t.Error("reverse outer flow took the forward flow's inner tuple")
 	}
 }

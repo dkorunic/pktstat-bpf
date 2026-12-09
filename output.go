@@ -208,6 +208,57 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 			sb.WriteString((time.Duration(v.SRTTUs) * time.Microsecond).String())
 		}
 
+		if v.TTLMin != 0 {
+			sb.WriteString(", ttl: ")
+			sb.WriteString(strconv.Itoa(int(v.TTLMin)))
+
+			if v.TTLMax != v.TTLMin {
+				sb.WriteByte('-')
+				sb.WriteString(strconv.Itoa(int(v.TTLMax)))
+			}
+		}
+
+		if v.DSCP != 0 {
+			sb.WriteString(", dscp: ")
+			sb.WriteString(strconv.Itoa(int(v.DSCP)))
+		}
+
+		if v.ECN != "" {
+			sb.WriteString(", ecn: ")
+			sb.WriteString(v.ECN)
+		}
+
+		if v.TLSVersion != "" {
+			sb.WriteString(", tls: ")
+			sb.WriteString(v.TLSVersion)
+			sb.WriteByte(' ')
+			sb.WriteString(v.TLSCipher)
+
+			if v.ALPN != "" {
+				sb.WriteByte(' ')
+				sb.WriteString(v.ALPN)
+			}
+		}
+
+		if v.InnerSrcIP.IsValid() {
+			sb.WriteString(", inner: ")
+
+			if hasL4Ports(v.InnerProto) {
+				sb.WriteString(netip.AddrPortFrom(v.InnerSrcIP, v.InnerSrcPort).String())
+				sb.WriteString(" -> ")
+				sb.WriteString(netip.AddrPortFrom(v.InnerDstIP, v.InnerDstPort).String())
+			} else { // ICMP type/code and the like are not ports
+				sb.WriteString(v.InnerSrcIP.String())
+				sb.WriteString(" -> ")
+				sb.WriteString(v.InnerDstIP.String())
+			}
+
+			sb.WriteByte(' ')
+			sb.WriteString(v.InnerProto)
+			sb.WriteString(", vni: ")
+			sb.WriteString(strconv.FormatUint(uint64(v.VNI), 10))
+		}
+
 		if v.ConnectUs != 0 {
 			sb.WriteString(", connect: ")
 			sb.WriteString((time.Duration(v.ConnectUs) * time.Microsecond).String())
@@ -237,6 +288,21 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 		if v.DstHost != "" {
 			sb.WriteString(", dstHost: ")
 			sb.WriteString(v.DstHost)
+		}
+
+		if v.SrcNetName != "" {
+			sb.WriteString(", srcNet: ")
+			sb.WriteString(v.SrcNetName)
+		}
+
+		if v.DstNetName != "" {
+			sb.WriteString(", dstNet: ")
+			sb.WriteString(v.DstNetName)
+		}
+
+		if v.CommunityID != "" {
+			sb.WriteString(", communityId: ")
+			sb.WriteString(v.CommunityID)
 		}
 
 		if v.ConnFail != "" {
@@ -647,6 +713,10 @@ var aggKeyFuncs = map[string]func(statEntry) string{
 	"dnsrcode":  func(e statEntry) string { return e.DNSRcode },
 	"service":   serviceKey,
 	"iface":     func(e statEntry) string { return e.Iface },
+
+	"srcnetname":  func(e statEntry) string { return e.SrcNetName },
+	"dstnetname":  func(e statEntry) string { return e.DstNetName },
+	"netnamepair": netNamePair,
 }
 
 // serviceKey is the server end of a row ("addr:port/proto") by its Role;

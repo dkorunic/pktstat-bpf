@@ -51,7 +51,7 @@ var (
 	// Per-flow annotation maps, set by run for the modes that write them
 	// (nil otherwise), and their per-read snapshots. flow_app_proto is
 	// passed to listMap instead, for historical reasons.
-	flowRTTMap, flowDNSMap, natMap, connFailMap, flowFirstMap, flowRoleMap, flowConnectMap *ebpf.Map
+	flowRTTMap, flowDNSMap, natMap, connFailMap, flowFirstMap, flowRoleMap, flowConnectMap, flowTunnelMap *ebpf.Map
 
 	appProtoSnap flowSnapshot[tcFlowkey, uint8]
 	rttSnap      flowSnapshot[tcFlowkey, uint32]
@@ -61,6 +61,7 @@ var (
 	firstSnap    flowSnapshot[tcStatkey, uint32]
 	roleSnap     flowSnapshot[tcFlowkey, uint8]
 	connectSnap  flowSnapshot[tcFlowkey, uint32]
+	tunnelSnap   flowSnapshot[tcFlowkey, tcTunnelinfo]
 
 	// clockNow is the instant of the current listMap read; see flowClock.
 	clockNow flowClock
@@ -168,6 +169,13 @@ func sumPerCPUValue(perCPU []tcStatvalue) tcStatvalue {
 		sum.Bytes += perCPU[i].Bytes
 		sum.TcpFlags |= perCPU[i].TcpFlags
 		sum.LastSeen = max(sum.LastSeen, perCPU[i].LastSeen)
+		sum.Ipmeta |= perCPU[i].Ipmeta
+		sum.TtlMax = max(sum.TtlMax, perCPU[i].TtlMax)
+
+		// 0 = this CPU saw no IP header for the flow, not a TTL of 0.
+		if t := perCPU[i].TtlMin; t != 0 && (sum.TtlMin == 0 || t < sum.TtlMin) {
+			sum.TtlMin = t
+		}
 	}
 
 	return sum
@@ -234,6 +242,7 @@ func listMap(m *ebpf.Map, l7 *ebpf.Map, start time.Time, buf []statEntry) ([]sta
 	firstSnap.read(flowFirstMap)
 	roleSnap.read(flowRoleMap)
 	connectSnap.read(flowConnectMap)
+	tunnelSnap.read(flowTunnelMap)
 	clear(connFailHit)
 
 	clockNow = readFlowClock()
@@ -275,7 +284,7 @@ func appendConnFails(stats []statEntry) []statEntry {
 			DstPort:   k.DstPort,
 			ConnFail:  connFailName(cf.Reason),
 		}
-		nameHosts(&e)
+		nameHosts(&e, k.Proto)
 
 		stats = append(stats, e)
 	}
@@ -283,10 +292,24 @@ func appendConnFails(stats []statEntry) []statEntry {
 	return stats
 }
 
-// nameHosts fills in the --resolve names of e's addresses.
-func nameHosts(e *statEntry) {
+// nameHosts fills in what is derived from e's addresses alone: --resolve
+// names, --netnames ranges and the --community-id hash (proto is the
+// row's BPF protocol number; retransmits hash as the TCP flow they are).
+func nameHosts(e *statEntry, proto uint8) {
 	if resolving {
 		e.SrcHost, e.DstHost = hostNames.get(e.SrcIP), hostNames.get(e.DstIP)
+	}
+
+	if netNames != nil {
+		e.SrcNetName, e.DstNetName = netNames.lookup(e.SrcIP), netNames.lookup(e.DstIP)
+	}
+
+	if withCommunityID {
+		if proto == protoTCPRetx {
+			proto = protoTCPNum
+		}
+
+		e.CommunityID = communityID(0, e.SrcIP, e.DstIP, proto, e.SrcPort, e.DstPort)
 	}
 }
 
@@ -421,6 +444,10 @@ func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow 
 		Comm:      internComm(key.Comm),
 		CGroup:    cgroupPath(key.Cgroupid),
 		TCPFlags:  val.TcpFlags,
+		TTLMin:    val.TtlMin,
+		TTLMax:    val.TtlMax,
+		DSCP:      val.Ipmeta & bpfIPMetaDSCP,
+		ECN:       ecnName(val.Ipmeta),
 		cgroupID:  key.Cgroupid,
 	}
 
@@ -436,7 +463,7 @@ func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow 
 		e.DstIP = bytesToAddr(key.Dstip.In6U.U6Addr8)
 	}
 
-	nameHosts(&e)
+	nameHosts(&e, key.Proto)
 	clockNow.stamp(&e, firstSnap.m[key], val.LastSeen)
 
 	stats = append(stats, e)
@@ -457,6 +484,18 @@ func annotate(e *statEntry, fk, rev tcFlowkey) {
 
 	if us, ok := lookupEither(connectSnap.m, fk, rev); ok {
 		e.ConnectUs = us
+	}
+
+	if tunnelSnap.m != nil {
+		if ti, ok := tunnelSnap.m[fk]; ok {
+			setTunnel(e, ti)
+		}
+	}
+
+	if tlsInfoOn {
+		if ti, ok := tlsFlows.lookup(fk, rev); ok {
+			e.TLSVersion, e.TLSCipher, e.ALPN = tlsVersionName(ti.Version), tlsCipherName(ti.Cipher), ti.ALPN
+		}
 	}
 
 	if di, ok := lookupEither(dnsSnap.m, fk, rev); ok && di.Responses > 0 {
@@ -788,4 +827,31 @@ func cgroupPath(id uint64) string {
 	}
 
 	return ""
+}
+
+// IPMETA_* in bpf/counter_common.h: statvalue.ipmeta.
+const (
+	bpfIPMetaDSCP = 0x3f
+	bpfIPMetaECT  = 0x40
+	bpfIPMetaCE   = 0x80
+)
+
+// ecnName names the ECN marks a flow carried: CE outranks ECN-capable.
+func ecnName(ipmeta uint8) string {
+	switch {
+	case ipmeta&bpfIPMetaCE != 0:
+		return "CE"
+	case ipmeta&bpfIPMetaECT != 0:
+		return "ECT" //nolint:misspell // ECN-Capable Transport
+	}
+
+	return ""
+}
+
+// setTunnel copies a flow_tunnel entry onto e.
+func setTunnel(e *statEntry, ti tcTunnelinfo) {
+	e.InnerSrcIP, e.InnerDstIP = bytesToAddr(ti.Srcip.In6U.U6Addr8), bytesToAddr(ti.Dstip.In6U.U6Addr8)
+	e.InnerProto = protoToString(ti.Proto)
+	e.InnerSrcPort, e.InnerDstPort = ti.SrcPort, ti.DstPort
+	e.VNI = uint32(ti.Vni[0])<<16 | uint32(ti.Vni[1])<<8 | uint32(ti.Vni[2])
 }

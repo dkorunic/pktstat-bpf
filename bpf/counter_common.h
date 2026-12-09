@@ -35,7 +35,13 @@ typedef struct statvalue_t {
   // CPU like the counters; userspace ORs the slots. 0 for KProbes, which
   // sees sockets rather than segments.
   __u8 tcp_flags;
-  __u8 _pad[3];
+  // IP TTL / hop limit range seen (0 = none yet on this CPU) and the DSCP
+  // and ECN marks: DSCP values ORed in bits 0-5, IPMETA_ECT (an ECN-capable
+  // codepoint) and IPMETA_CE (congestion experienced) ORed in. Packet
+  // modes only; userspace takes min/max/OR over the CPUs.
+  __u8 ttl_min;
+  __u8 ttl_max;
+  __u8 ipmeta;
   // Seconds of CLOCK_MONOTONIC (bpf_ktime_get_ns) at this CPU's latest
   // packet; userspace takes the max over CPUs. Unused in total_count.
   __u32 last_seen;
@@ -258,6 +264,10 @@ volatile const __u8 arp_enabled = 1;
 // IP → name from their A/AAAA records. Off folds the emission away.
 volatile const __u8 resolve_enabled = 0;
 
+// --tls: copy each flow's TLS ServerHello to userspace (dns_events), which
+// reads the negotiated version, cipher and ALPN from it.
+volatile const __u8 tls_enabled = 0;
+
 // ESP: 32-bit SPI split across src_port (high 16) / dst_port (low 16).
 static inline __attribute__((always_inline)) int
 parse_esp(void *transport, void *data_end, statkey *key) {
@@ -352,6 +362,12 @@ parse_sctp(void *transport, void *data_end, statkey *key) {
   return OK;
 }
 
+// Cleared by userland when a kernel's verifier rejects the full program as
+// too large (seen on 4.18-5.8 with --resolve/--tls): folds away the newer
+// L7 signatures (SNIFF_EXT in sniff.h) and VXLAN/Geneve decoding, which
+// multiply the verifier's work on kernels with weaker state pruning.
+volatile const __u8 ext_enabled = 1;
+#define SNIFF_EXT ext_enabled
 #include "sniff.h"
 
 // l7_flowkey builds the flow_app_proto key for `key` and reports whether the
@@ -380,24 +396,28 @@ l7_flowkey(const statkey *key, flowkey *fk) {
   return bpf_map_lookup_elem(&flow_app_proto, fk) == NULL;
 }
 
+
 // l7_store sniffs buf and caches the verdict. A short peek (< L7_PEEK_LEN)
 // can confirm a signature but cannot rule one out, so its UNKNOWN is not
 // cached: under BPF_NOEXIST the first write wins for the flow's lifetime.
 //
-// Returns true when, under --resolve, this call cached the flow and buf
-// opens a TLS ClientHello: the caller then copies the hello out for its
-// SNI. The first-write test makes that once per flow.
+// Returns true when this call cached the flow and buf opens a TLS hello
+// userspace wants: a ClientHello under --resolve (for its SNI), a
+// ServerHello under --tls (version, cipher, ALPN). The caller then copies
+// it out; the first-write test makes that once per flow and direction.
 static inline __attribute__((always_inline)) bool
-l7_store(const flowkey *fk, const __u8 *buf, __u32 peek_len, __u8 l4_proto) {
-  __u8 app = sniff_app_proto(buf, peek_len, l4_proto);
+l7_store(const flowkey *fk, const __u8 *buf, __u32 peek_len, __u8 l4_proto,
+         __u32 l7_len) {
+  __u8 app = sniff_app_proto(buf, peek_len, l4_proto, l7_len);
   if (peek_len < L7_PEEK_LEN && app == APP_PROTO_UNKNOWN) {
     return false;
   }
 
   // BPF_NOEXIST is safe: concurrent writers for one flow agree.
   return bpf_map_update_elem(&flow_app_proto, fk, &app, BPF_NOEXIST) == 0 &&
-         resolve_enabled && app == APP_PROTO_TLS && buf[0] == 0x16 &&
-         buf[5] == TLS_HS_CLIENT_HELLO;
+         app == APP_PROTO_TLS && buf[0] == 0x16 &&
+         ((resolve_enabled && buf[5] == TLS_HS_CLIENT_HELLO) ||
+          (tls_enabled && buf[5] == TLS_HS_SERVER_HELLO));
 }
 
 // flowkey_of copies key's 5-tuple; the pad must stay zero (byte-wise keys).
@@ -506,8 +526,35 @@ typedef struct dns_event_t {
   __u16 len;
   __u8 kind;
   __u8 _pad;
-  struct in6_addr addr;
+  flowkey fk; // the flow a TLS hello was seen on; zero for DNS
 } dns_event;
+
+// Scratch for KProbes, whose contexts carry no packet to append: the
+// message (a DNS answer or a TLS hello) is copied here first (too big for
+// the 512-byte BPF stack).
+struct dns_copy {
+  dns_event ev;
+  __u8 msg[TLS_HELLO_MAX];
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct dns_copy);
+} dns_scratch SEC(".maps");
+
+_Static_assert((TLS_HELLO_MAX & (TLS_HELLO_MAX - 1)) == 0,
+               "copy_len_bound masks with TLS_HELLO_MAX - 1");
+
+// copy_len_bound restates a length already clamped below TLS_HELLO_MAX as
+// a mask, the one bound every verifier tracks: 5.4-5.8 lose the clamp's
+// compare and then reject the dns_copy read as unbounded. The barrier keeps
+// clang from dropping the AND as redundant.
+static inline __attribute__((always_inline)) __u32 copy_len_bound(__u32 len) {
+  barrier_var(len);
+  return len & (TLS_HELLO_MAX - 1);
+}
 
 // dns_has_answers: a server's (port 53 source) successful standard-query
 // response carrying at least one answer record — the only kind worth naming
@@ -599,7 +646,34 @@ typedef struct pkt_ctx_t {
   __u64 cgroupid; // TC egress: the sending socket's cgroup, else 0
   __u32 netns;
   __u8 tcp_flags;
+  __u8 ttl; // IP TTL / hop limit, for update_val_flags; 0 = no IP header
+  __u8 tos; // IPv4 TOS / IPv6 traffic class: DSCP << 2 | ECN
 } pkt_ctx;
+
+// emit_name_event sends a dns_event followed by the packet's first off + len
+// bytes (perf ctx-length flag). The 48-byte header is built in dns_scratch,
+// not on the stack, which the packet programs have little of left.
+static inline __attribute__((always_inline)) void
+emit_name_event(const pkt_ctx *pc, __u32 off, __u32 len, __u8 kind,
+                const flowkey *fk) {
+  __u32 zero = 0;
+  struct dns_copy *c = bpf_map_lookup_elem(&dns_scratch, &zero);
+  if (!c) {
+    return;
+  }
+  c->ev.off = off;
+  c->ev.len = (__u16)len;
+  c->ev.kind = kind;
+  c->ev._pad = 0;
+  if (fk) {
+    c->ev.fk = *fk;
+  } else {
+    __builtin_memset(&c->ev.fk, 0, sizeof(c->ev.fk));
+  }
+  __u64 cap = (__u64)off + len;
+  bpf_perf_event_output(pc->ctx, &dns_events, BPF_F_CURRENT_CPU | (cap << 32),
+                        &c->ev, sizeof(c->ev));
+}
 
 // peek_payload copies len bytes at payload: direct access when linear,
 // bpf_skb_load_bytes for fragments (TC/cgroup only; XDP has no skb).
@@ -640,10 +714,7 @@ dns_peek(const pkt_ctx *pc, void *transport, void *data_end, __u32 l4_len,
     if (len > DNS_MSG_MAX) {
       len = DNS_MSG_MAX;
     }
-    dns_event ev = {.off = (__u32)(msg - pc->data), .len = (__u16)len};
-    __u64 cap = (__u64)ev.off + len;
-    bpf_perf_event_output(pc->ctx, &dns_events, BPF_F_CURRENT_CPU | (cap << 32),
-                          &ev, sizeof(ev));
+    emit_name_event(pc, (__u32)(msg - pc->data), len, 0, NULL);
   }
 }
 
@@ -725,21 +796,16 @@ detect_and_cache_l7(const pkt_ctx *pc, void *transport, void *data_end,
     return;
   }
 
-  if (l7_store(&fk, buf, full ? L7_PEEK_LEN : L7_SHORT_PEEK_LEN, l4_proto) &&
+  if (l7_store(&fk, buf, full ? L7_PEEK_LEN : L7_SHORT_PEEK_LEN, l4_proto,
+               l4_len - l4_hdr_len) &&
       l4_proto == IPPROTO_TCP) {
-    // The ClientHello goes out with the packet itself (perf ctx-length
-    // flag), as DNS answers do; addr is the server it was sent to.
+    // The hello goes out with the packet itself (perf ctx-length flag), as
+    // DNS answers do, tagged with the flow it was seen on.
     __u32 len = l4_len - l4_hdr_len;
     if (len > TLS_HELLO_MAX) {
       len = TLS_HELLO_MAX;
     }
-    dns_event ev = {.off = (__u32)(payload - pc->data),
-                    .len = (__u16)len,
-                    .kind = NAME_EV_TLS,
-                    .addr = key->dstip};
-    __u64 cap = (__u64)ev.off + len;
-    bpf_perf_event_output(pc->ctx, &dns_events, BPF_F_CURRENT_CPU | (cap << 32),
-                          &ev, sizeof(ev));
+    emit_name_event(pc, (__u32)(payload - pc->data), len, NAME_EV_TLS, &fk);
   }
 }
 
@@ -758,7 +824,7 @@ detect_and_cache_l7(const pkt_ctx *pc, void *transport, void *data_end,
 // must preserve this convention; inconsistent orientation would produce
 // duplicate opposite-direction entries in flow_app_proto under BPF_NOEXIST.
 static __attribute__((noinline)) void
-detect_and_cache_l7_skb(struct sk_buff *skb, __u32 payload_off,
+detect_and_cache_l7_skb(void *ctx, struct sk_buff *skb, __u32 payload_off,
                         const statkey *key) {
   flowkey fk;
   if (!l7_flowkey(key, &fk)) {
@@ -782,7 +848,41 @@ detect_and_cache_l7_skb(struct sk_buff *skb, __u32 payload_off,
     return;
   }
 
-  l7_store(&fk, buf, peek, key->proto);
+  // The payload runs from payload_off to the end of the skb (skb->len
+  // counts from skb->data, fragments included); 0 if data is past it.
+  __u32 data_off = (__u32)((unsigned char *)BPF_CORE_READ(skb, data) - head);
+  __u32 skb_len = BPF_CORE_READ(skb, len);
+  __u32 l7_len = payload_off >= data_off && payload_off - data_off < skb_len
+                     ? skb_len - (payload_off - data_off)
+                     : 0;
+
+  if (!l7_store(&fk, buf, peek, key->proto, l7_len) ||
+      key->proto != IPPROTO_TCP) {
+    return;
+  }
+
+  // A hello received (a ServerHello to a local client, a ClientHello to a
+  // local server): copied from the linear data only, like the peek.
+  __u32 zero = 0;
+  struct dns_copy *c = bpf_map_lookup_elem(&dns_scratch, &zero);
+  if (!c) {
+    return;
+  }
+  __u32 len = tail - payload_off;
+  if (len > TLS_HELLO_MAX - 1) {
+    len = TLS_HELLO_MAX - 1;
+  }
+  len = copy_len_bound(len);
+  if (len < L7_PEEK_LEN ||
+      bpf_probe_read_kernel(c->msg, len, head + payload_off) != 0) {
+    return;
+  }
+  c->ev.off = 0;
+  c->ev.len = (__u16)len;
+  c->ev.kind = NAME_EV_TLS;
+  c->ev.fk = fk;
+  bpf_perf_event_output(ctx, &dns_events, BPF_F_CURRENT_CPU, c,
+                        sizeof(c->ev) + len);
 }
 
 // extract_tcp_flowkey_skb fills `key` (srcip, dstip, src_port, dst_port,
@@ -882,7 +982,7 @@ extract_tcp_flowkey_skb(struct sk_buff *skb, statkey *key, __u16 eth_proto) {
 // consistent with pkt_count. Safe to call unconditionally; returns
 // immediately for non-TCP or non-IP skbs.
 static inline __attribute__((always_inline)) void
-sniff_tcp_skb(struct sk_buff *skb, __u16 eth_proto) {
+sniff_tcp_skb(void *ctx, struct sk_buff *skb, __u16 eth_proto) {
   // Gated here rather than only in detect_and_cache_l7_skb so that
   // extract_tcp_flowkey_skb — a noinline sub-program doing a dozen
   // BPF_CORE_READs — is skipped as well under --aggregate.
@@ -899,7 +999,7 @@ sniff_tcp_skb(struct sk_buff *skb, __u16 eth_proto) {
   }
   key.netns = skb_netns(skb); // for a --netns filter in l7_flowkey
 
-  detect_and_cache_l7_skb(skb, payload_off, &key);
+  detect_and_cache_l7_skb(ctx, skb, payload_off, &key);
 }
 
 // ARP IPv4-over-Ethernet only. SPA→srcip, TPA→dstip, src_port=opcode.
@@ -1000,6 +1100,163 @@ static __attribute__((noinline)) void frag_restore(statkey *key, __u32 id) {
   }
 }
 
+// flow_tunnel: the inner 5-tuple and VNI of a VXLAN or Geneve flow, keyed
+// by the outer UDP flowkey, from its first packet whose headers are in
+// reach. Both encapsulations hash the inner flow into the outer source
+// port, so an outer tuple normally carries one inner flow; another inner
+// flow hashing onto the same port keeps the first one's label.
+typedef struct tunnelinfo_t {
+  struct in6_addr srcip;
+  struct in6_addr dstip;
+  __u16 src_port; // ICMP: type
+  __u16 dst_port; // ICMP: code
+  __u8 proto;
+  __u8 vni[3];
+} tunnelinfo;
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, MAX_ENTRIES);
+  __type(key, flowkey);
+  __type(value, tunnelinfo);
+} flow_tunnel SEC(".maps");
+
+#define ETH_P_TEB 0x6558 // Transparent Ethernet Bridging (Geneve payload)
+
+// tunnel_note's working set, ~120 bytes, lives here rather than on the stack:
+// it is inlined into every packet program, and on its own it pushed their
+// combined stack (main + dns_track + filter_match) past 512 bytes on kernels
+// that round each frame up to 32.
+typedef struct tunnel_scratch_t {
+  flowkey fk;
+  tunnelinfo ti;
+  __u8 buf[40]; // VXLAN/Geneve header, then the inner Ethernet / IP / L4
+} tunnel_scratch_t;
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, tunnel_scratch_t);
+} tunnel_scratch SEC(".maps");
+
+// tunnel_note records the inner flow of a VXLAN (4789) or Geneve (6081)
+// datagram once per outer flow. Offsets stay masked: older verifiers want
+// every variable packet offset bounded where it is used.
+static inline __attribute__((always_inline)) void
+tunnel_note(const pkt_ctx *pc, void *udp, void *data_end, const statkey *key) {
+  if (!ext_enabled) {
+    return;
+  }
+  if (key->dst_port != VXLAN_PORT && key->dst_port != GENEVE_PORT) {
+    return;
+  }
+  if (!annotate_ok(key)) {
+    return;
+  }
+  __u32 zero = 0;
+  tunnel_scratch_t *s = bpf_map_lookup_elem(&tunnel_scratch, &zero);
+  if (!s) {
+    return;
+  }
+  flowkey_of(key, &s->fk);
+  if (bpf_map_lookup_elem(&flow_tunnel, &s->fk)) {
+    return;
+  }
+
+  void *hdr = udp + sizeof(struct udphdr);
+  __u8 *h = s->buf;
+  if (!peek_payload(pc, hdr, data_end, h, 8)) {
+    return;
+  }
+  __builtin_memset(&s->ti, 0, sizeof(s->ti));
+  tunnelinfo *ti = &s->ti;
+  ti->vni[0] = h[4];
+  ti->vni[1] = h[5];
+  ti->vni[2] = h[6];
+
+  __u32 off = 8;
+  __u16 inner;
+  if (key->dst_port == VXLAN_PORT) {
+    if (!(h[0] & 0x08)) { // I flag: VNI valid
+      return;
+    }
+    inner = ETH_P_TEB;
+  } else {
+    if (h[0] >> 6) { // Geneve version 0 only
+      return;
+    }
+    off += (__u32)(h[0] & 0x3f) * 4; // options
+    inner = ((__u16)h[2] << 8) | h[3];
+  }
+
+  __u8 *ip = s->buf; // inner Ethernet header first, then the IP header
+  if (inner == ETH_P_TEB) {
+    barrier_var(off);
+    off &= 0x1ff;
+    if (!peek_payload(pc, hdr + off, data_end, ip, 14)) {
+      return;
+    }
+    inner = ((__u16)ip[12] << 8) | ip[13];
+    off += 14;
+  }
+
+  __u32 l4off;
+  barrier_var(off);
+  off &= 0x1ff;
+  if (inner == ETH_P_IP) {
+    if (!peek_payload(pc, hdr + off, data_end, ip, 20) || (ip[0] >> 4) != 4 ||
+        (ip[0] & 0xf) < 5) {
+      return;
+    }
+    ti->proto = ip[9];
+    __be32 a;
+    __builtin_memcpy(&a, ip + 12, 4);
+    MAP_V4_IN_V6(ti->srcip, a);
+    __builtin_memcpy(&a, ip + 16, 4);
+    MAP_V4_IN_V6(ti->dstip, a);
+    if ((((__u16)ip[6] << 8) | ip[7]) & IP4_FRAG_OFFSET_MASK) {
+      goto store; // a non-first fragment has no L4 header
+    }
+    l4off = off + (__u32)(ip[0] & 0xf) * 4;
+  } else if (inner == ETH_P_IPV6) {
+    if (!peek_payload(pc, hdr + off, data_end, ip, 40)) {
+      return;
+    }
+    ti->proto = ip[6];
+    __builtin_memcpy(&ti->srcip, ip + 8, 16);
+    __builtin_memcpy(&ti->dstip, ip + 24, 16);
+    l4off = off + 40;
+  } else {
+    return;
+  }
+
+  switch (ti->proto) {
+  case IPPROTO_TCP:
+  case IPPROTO_UDP:
+  case IPPROTO_SCTP:
+    barrier_var(l4off); // keep the mask: pre-5.10 forgets spilled bounds
+    l4off &= 0x3ff;
+    if (peek_payload(pc, hdr + l4off, data_end, ip, 4)) {
+      ti->src_port = ((__u16)ip[0] << 8) | ip[1];
+      ti->dst_port = ((__u16)ip[2] << 8) | ip[3];
+    }
+    break;
+  case IPPROTO_ICMP:
+  case IPPROTO_ICMPV6:
+    barrier_var(l4off); // keep the mask: pre-5.10 forgets spilled bounds
+    l4off &= 0x3ff;
+    if (peek_payload(pc, hdr + l4off, data_end, ip, 2)) {
+      ti->src_port = ip[0];
+      ti->dst_port = ip[1];
+    }
+    break;
+  }
+
+store:
+  bpf_map_update_elem(&flow_tunnel, &s->fk, ti, BPF_NOEXIST);
+}
+
 static inline __attribute__((always_inline)) int
 process_ip4(pkt_ctx *pc, struct iphdr *ip4, void *data_end,
             statkey *key) {
@@ -1065,6 +1322,7 @@ process_ip4(pkt_ctx *pc, struct iphdr *ip4, void *data_end,
     detect_and_cache_l7(pc, transport, data_end, IPPROTO_UDP,
                         (__u32)sizeof(*udp), l4_len, key);
     dns_peek(pc, transport, data_end, l4_len, key);
+    tunnel_note(pc, transport, data_end, key);
     break;
   }
   case IPPROTO_ICMP: {
@@ -1185,6 +1443,7 @@ process_ip6(pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
     detect_and_cache_l7(pc, transport, data_end, IPPROTO_UDP,
                         (__u32)sizeof(*udp), l4_len, key);
     dns_peek(pc, transport, data_end, l4_len, key);
+    tunnel_note(pc, transport, data_end, key);
     break;
   }
   case IPPROTO_ICMPV6: {
@@ -1211,10 +1470,34 @@ process_ip6(pkt_ctx *pc, struct ipv6hdr *ip6, void *data_end,
   return OK;
 }
 
-// update_val_flags counts one packet of size bytes for key, ORing tcp_flags
-// into the row (0 where no TCP header was parsed).
+#define IPMETA_DSCP 0x3f
+#define IPMETA_ECT 0x40
+#define IPMETA_CE 0x80
+
+// ip_meta folds one packet's TTL and TOS into this CPU's slot (see
+// statvalue.ttl_min); ttl 0 means no IP header was parsed.
 static inline __attribute__((always_inline)) void
-update_val_flags(statkey *key, size_t size, __u8 tcp_flags) {
+ip_meta(statvalue *val, __u8 ttl, __u8 tos) {
+  if (!ttl) {
+    return;
+  }
+  if (!val->ttl_min || ttl < val->ttl_min) {
+    val->ttl_min = ttl;
+  }
+  if (ttl > val->ttl_max) {
+    val->ttl_max = ttl;
+  }
+  __u8 ecn = tos & 3;
+  val->ipmeta |= (tos >> 2) | (ecn ? IPMETA_ECT : 0) |
+                 (ecn == 3 ? IPMETA_CE : 0);
+}
+
+// update_val_flags counts one packet of size bytes for key, ORing tcp_flags
+// into the row (0 where no TCP header was parsed) and folding in the IP
+// TTL/TOS (ttl 0 where no IP header was).
+static inline __attribute__((always_inline)) void
+update_val_flags(statkey *key, size_t size, __u8 tcp_flags, __u8 ttl,
+                 __u8 tos) {
   // Folded at load time when no --host/--port/--proto filter is set.
   if (filter_enabled && !filter_match(key)) {
     return;
@@ -1246,12 +1529,14 @@ update_val_flags(statkey *key, size_t size, __u8 tcp_flags) {
     val->bytes += size;
     val->tcp_flags |= tcp_flags;
     val->last_seen = now;
+    ip_meta(val, ttl, tos);
     return;
   }
 
   // Lost BPF_NOEXIST race: += on this CPU's zeroed slot still sums correctly.
   statvalue initval = {
       .packets = 1, .bytes = size, .tcp_flags = tcp_flags, .last_seen = now};
+  ip_meta(&initval, ttl, tos);
   if (likely(bpf_map_update_elem(&pkt_count, key, &initval, BPF_NOEXIST) ==
              0)) {
     bpf_map_update_elem(&flow_first, key, &now, BPF_ANY);
@@ -1264,12 +1549,13 @@ update_val_flags(statkey *key, size_t size, __u8 tcp_flags) {
     val->bytes += size;
     val->tcp_flags |= tcp_flags;
     val->last_seen = now;
+    ip_meta(val, ttl, tos);
   }
 }
 
 static inline __attribute__((always_inline)) void update_val(statkey *key,
                                                              size_t size) {
-  update_val_flags(key, size, 0);
+  update_val_flags(key, size, 0, 0, 0);
 }
 
 static inline __attribute__((always_inline)) bool
@@ -1284,9 +1570,21 @@ process_l3(pkt_ctx *pc, void *l3, void *data_end, __u16 proto_host,
   key->netns = pc->netns;
 
   if (proto_host == ETH_P_IP) {
-    return process_ip4(pc, (struct iphdr *)l3, data_end, key) == OK;
+    struct iphdr *ip4 = l3;
+    if (unlikely((void *)ip4 + sizeof(*ip4) > data_end)) {
+      return false;
+    }
+    pc->ttl = ip4->ttl;
+    pc->tos = ip4->tos;
+    return process_ip4(pc, ip4, data_end, key) == OK;
   }
-  return process_ip6(pc, (struct ipv6hdr *)l3, data_end, key) == OK;
+  struct ipv6hdr *ip6 = l3;
+  if (unlikely((void *)ip6 + sizeof(*ip6) > data_end)) {
+    return false;
+  }
+  pc->ttl = ip6->hop_limit;
+  pc->tos = (__u8)((ip6->priority << 4) | (ip6->flow_lbl[0] >> 4));
+  return process_ip6(pc, ip6, data_end, key) == OK;
 }
 
 // l2_key keys a non-IP frame (LLDP, STP, PROFINET, MPLS, PPPoE, LACP, …) as
@@ -1356,7 +1654,7 @@ process_eth(pkt_ctx *pc, void *data_end, __u64 pkt_len, __u8 dir) {
 
   key.cgroupid = pc->cgroupid;
   key.dir = dir;
-  update_val_flags(&key, pkt_len, pc->tcp_flags);
+  update_val_flags(&key, pkt_len, pc->tcp_flags, pc->ttl, pc->tos);
 
   // NULL under XDP (no socket there): the branch folds away.
   if (pc->skb) {

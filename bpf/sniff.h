@@ -42,14 +42,53 @@ static inline __attribute__((always_inline)) bool iec104_type_ok(__u8 t) {
          (t >= 110 && t <= 113) || (t >= 120 && t <= 127);
 }
 
+// SNIFF_EXT gates the signatures added after the first release (MySQL,
+// Redis, Kafka, MongoDB, SMB, Kerberos); the BPF side maps it to a
+// load-time constant so it can be folded away on old verifiers.
+#ifndef SNIFF_EXT
+#define SNIFF_EXT 1
+#endif
+
+// krb_tag reports whether t is the DER application tag of a Kerberos
+// AS-REQ/AS-REP/TGS-REQ/TGS-REP (10..13) or KRB-ERROR (30).
+static inline __attribute__((always_inline)) bool krb_tag(__u8 t) {
+  return (t >= 0x6a && t <= 0x6d) || t == 0x7e;
+}
+
+// der_seq reports whether b opens a DER length (short, 0x81 or 0x82 form)
+// followed by a SEQUENCE tag. Constant offsets only: older verifiers
+// refuse a variable-offset stack read.
+static inline __attribute__((always_inline)) bool der_seq(const __u8 *b) {
+  return (b[0] < 0x80 && b[1] == 0x30) || (b[0] == 0x81 && b[2] == 0x30) ||
+         (b[0] == 0x82 && b[3] == 0x30);
+}
+
+// der_total is the length of a DER length field at b plus the content it
+// announces (0 for a form der_seq does not take).
+static inline __attribute__((always_inline)) __u32 der_total(const __u8 *b) {
+  if (b[0] < 0x80) {
+    return 1 + (__u32)b[0];
+  }
+  if (b[0] == 0x81) {
+    return 2 + (__u32)b[1];
+  }
+  if (b[0] == 0x82) {
+    return 3 + (((__u32)b[1] << 8) | (__u32)b[2]);
+  }
+  return 0;
+}
+
 // sniff_app_proto identifies an APP_PROTO_* from a pre-read L7 payload
-// prefix. Pure logic over a fixed-size buffer — no memory access, no map
+// prefix. l7_len is the whole L7 payload length of the segment or datagram
+// (0 when unknown): length-prefixed protocols (Kafka, MongoDB, Kerberos)
+// are only told from noise by their length field matching it. Pure logic over a fixed-size buffer — no memory access, no map
 // calls. The caller is responsible for filling `buf` from packet payload
 // (direct access in TC/XDP/CGroup-SKB) or kernel skb (bpf_probe_read_kernel
 // in KProbes). Keep byte-identical with sniffAppProtoGo in sniff_test.go;
 // TestSniffAppProtoMatchesC enforces it.
 static inline __attribute__((always_inline)) __u8
-sniff_app_proto(const __u8 *buf, __u32 peek_len, __u8 l4_proto) {
+sniff_app_proto(const __u8 *buf, __u32 peek_len, __u8 l4_proto,
+                __u32 l7_len) {
   if (unlikely(peek_len < 5)) {
     return APP_PROTO_UNKNOWN;
   }
@@ -138,6 +177,49 @@ sniff_app_proto(const __u8 *buf, __u32 peek_len, __u8 l4_proto) {
       __u32 w2 = ((__u32)buf[4] << 24) | ((__u32)buf[5] << 16) |
                  ((__u32)buf[6] << 8) | (__u32)buf[7];
 
+      // Kafka request: BE size (excluding itself) = the rest of the segment,
+      // ApiKey <= 74, ApiVersion <= 20, and a correlation id below 65536
+      // except for ApiVersions (18) and Metadata (3). Ahead of PostgreSQL,
+      // whose startup length includes itself.
+      if (SNIFF_EXT && peek_len >= 10 && l7_len && w + 4 == l7_len && b4 == 0 &&
+          buf[5] <= 74 && buf[6] == 0 && buf[7] <= 20 &&
+          ((buf[8] == 0 && buf[9] == 0) || buf[5] == 18 || buf[5] == 3)) {
+        return APP_PROTO_KAFKA;
+      }
+
+      // Kerberos over TCP: BE record length = the rest of the segment, then
+      // a request/reply/error application tag and a SEQUENCE.
+      if (SNIFF_EXT && peek_len >= 9 && l7_len && w + 4 == l7_len && krb_tag(b4) &&
+          der_seq(buf + 5)) {
+        return APP_PROTO_KERBEROS;
+      }
+
+      // SMB over NetBIOS session service: message type 0, then the SMB1
+      // (\xffSMB), SMB2 (\xfeSMB) or SMB3 transform (\xfdSMB) magic.
+      if (SNIFF_EXT && buf[0] == 0 &&
+          (w2 == 0xFF534D42 || w2 == 0xFE534D42 || w2 == 0xFD534D42)) {
+        return APP_PROTO_SMB;
+      }
+
+      // MySQL server greeting: 24-bit LE length, sequence 0, protocol 10,
+      // then a version string ("8.0.36", "5.5.5-10.11.6-MariaDB").
+      __u32 my_len = (__u32)buf[0] | ((__u32)buf[1] << 8) | ((__u32)buf[2] << 16);
+      if (SNIFF_EXT && buf[3] == 0 && b4 == 0x0a && my_len >= 30 && my_len < 1024 &&
+          (!l7_len || my_len + 4 == l7_len) && buf[5] >= '1' && buf[5] <= '9' &&
+          (buf[6] == '.' ||
+           (buf[6] >= '0' && buf[6] <= '9' && buf[7] == '.'))) {
+        return APP_PROTO_MYSQL;
+      }
+
+      // Redis RESP request: an array header "*<n>\r\n" (n < 100) opening a
+      // bulk string ("$").
+      if (SNIFF_EXT && buf[0] == '*' && buf[1] >= '1' && buf[1] <= '9' &&
+          ((buf[2] == '\r' && buf[3] == '\n' && b4 == '$') ||
+           (buf[2] >= '0' && buf[2] <= '9' && buf[3] == '\r' && b4 == '\n' &&
+            buf[5] == '$'))) {
+        return APP_PROTO_REDIS;
+      }
+
       // PostgreSQL: bytes[4:8] = v3.0 magic + len in [8, 16MiB), or SSL/GSS magic.
       if ((w2 == 0x00030000 && w > 7 && w < 0x01000000) ||
           w2 == 0x04D2162F || w2 == 0x04D2162E) {
@@ -175,6 +257,18 @@ sniff_app_proto(const __u8 *buf, __u32 peek_len, __u8 l4_proto) {
            (buf[3] == 0x06 && buf[6] == 'I' && buf[7] == 's' && peek_len > 10 && buf[10] == 0x03))) {
         return APP_PROTO_MQTT;
       }
+
+      // MongoDB request: LE messageLength = the whole segment (16 B to
+      // 48 MiB), a non-zero requestID and responseTo 0. The opcode at
+      // byte 12 is past the peek.
+      __u32 mlen = (__u32)buf[0] | ((__u32)buf[1] << 8) | ((__u32)buf[2] << 16) |
+                   ((__u32)buf[3] << 24);
+      if (SNIFF_EXT && peek_len >= L7_PEEK_LEN && l7_len >= 16 &&
+          l7_len <= (48U << 20) &&
+          mlen == l7_len && w2 != 0 && buf[8] == 0 && buf[9] == 0 &&
+          buf[10] == 0 && buf[11] == 0) {
+        return APP_PROTO_MONGODB;
+      }
     }
   }
 
@@ -199,6 +293,14 @@ sniff_app_proto(const __u8 *buf, __u32 peek_len, __u8 l4_proto) {
     // WireGuard: LE type 1/2/3 (handshake/response/cookie); type 4 excluded.
     if (w == 0x01000000 || w == 0x02000000 || w == 0x03000000) {
       return APP_PROTO_WIREGUARD;
+    }
+
+    // Kerberos over UDP: a request/reply/error application tag whose DER
+    // length covers exactly the datagram, then a SEQUENCE.
+    if (SNIFF_EXT && krb_tag(buf[0]) && l7_len &&
+        der_total(buf + 1) + 1 == l7_len &&
+        der_seq(buf + 1)) {
+      return APP_PROTO_KERBEROS;
     }
   }
 

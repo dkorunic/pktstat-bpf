@@ -29,13 +29,7 @@ type kprobeDnsCopy struct {
 		Len  uint16
 		Kind uint8
 		Pad  uint8
-		Addr struct {
-			_    structs.HostLayout
-			In6U struct {
-				_       structs.HostLayout
-				U6Addr8 [16]uint8
-			}
-		}
+		Fk   kprobeFlowkey
 	}
 	Msg [2048]uint8
 }
@@ -160,8 +154,39 @@ type kprobeStatvalue struct {
 	Packets  uint64
 	Bytes    uint64
 	TcpFlags uint8
-	Pad      [3]uint8
+	TtlMin   uint8
+	TtlMax   uint8
+	Ipmeta   uint8
 	LastSeen uint32
+}
+
+type kprobeTunnelScratchT struct {
+	_   structs.HostLayout
+	Fk  kprobeFlowkey
+	Ti  kprobeTunnelinfo
+	Buf [40]uint8
+}
+
+type kprobeTunnelinfo struct {
+	_     structs.HostLayout
+	Srcip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Dstip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	SrcPort uint16
+	DstPort uint16
+	Proto   uint8
+	Vni     [3]uint8
 }
 
 // Names of all BPF objects in the ELF.
@@ -179,11 +204,13 @@ const (
 	kprobeMapFlowFirst         = "flow_first"
 	kprobeMapFlowRole          = "flow_role"
 	kprobeMapFlowRtt           = "flow_rtt"
+	kprobeMapFlowTunnel        = "flow_tunnel"
 	kprobeMapFragPorts         = "frag_ports"
 	kprobeMapPktCount          = "pkt_count"
 	kprobeMapTcpRcvSeq         = "tcp_rcv_seq"
 	kprobeMapTcpSendInflight   = "tcp_send_inflight"
 	kprobeMapTotalCount        = "total_count"
+	kprobeMapTunnelScratch     = "tunnel_scratch"
 	kprobeProgIcmpRcv          = "icmp_rcv"
 	kprobeProgIcmpv6Rcv        = "icmpv6_rcv"
 	kprobeProgInetSockSetState = "inet_sock_set_state"
@@ -203,6 +230,7 @@ const (
 	kprobeVarAggregateOnly     = "aggregate_only"
 	kprobeVarArpEnabled        = "arp_enabled"
 	kprobeVarCgrpfsMagic       = "cgrpfs_magic"
+	kprobeVarExtEnabled        = "ext_enabled"
 	kprobeVarFilterEnabled     = "filter_enabled"
 	kprobeVarFilterMark        = "filter_mark"
 	kprobeVarFilterMarkMask    = "filter_mark_mask"
@@ -215,6 +243,7 @@ const (
 	kprobeVarFilterProtos      = "filter_protos"
 	kprobeVarFilterProtosOn    = "filter_protos_on"
 	kprobeVarResolveEnabled    = "resolve_enabled"
+	kprobeVarTlsEnabled        = "tls_enabled"
 )
 
 // loadKprobe returns the embedded CollectionSpec for kprobe.
@@ -292,11 +321,13 @@ type kprobeMapSpecs struct {
 	FlowFirst       *ebpf.MapSpec `ebpf:"flow_first"`
 	FlowRole        *ebpf.MapSpec `ebpf:"flow_role"`
 	FlowRtt         *ebpf.MapSpec `ebpf:"flow_rtt"`
+	FlowTunnel      *ebpf.MapSpec `ebpf:"flow_tunnel"`
 	FragPorts       *ebpf.MapSpec `ebpf:"frag_ports"`
 	PktCount        *ebpf.MapSpec `ebpf:"pkt_count"`
 	TcpRcvSeq       *ebpf.MapSpec `ebpf:"tcp_rcv_seq"`
 	TcpSendInflight *ebpf.MapSpec `ebpf:"tcp_send_inflight"`
 	TotalCount      *ebpf.MapSpec `ebpf:"total_count"`
+	TunnelScratch   *ebpf.MapSpec `ebpf:"tunnel_scratch"`
 }
 
 // kprobeVariableSpecs contains global variables before they are loaded into the kernel.
@@ -306,6 +337,7 @@ type kprobeVariableSpecs struct {
 	AggregateOnly  *ebpf.VariableSpec `ebpf:"aggregate_only"`
 	ArpEnabled     *ebpf.VariableSpec `ebpf:"arp_enabled"`
 	CgrpfsMagic    *ebpf.VariableSpec `ebpf:"cgrpfs_magic"`
+	ExtEnabled     *ebpf.VariableSpec `ebpf:"ext_enabled"`
 	FilterEnabled  *ebpf.VariableSpec `ebpf:"filter_enabled"`
 	FilterMark     *ebpf.VariableSpec `ebpf:"filter_mark"`
 	FilterMarkMask *ebpf.VariableSpec `ebpf:"filter_mark_mask"`
@@ -318,6 +350,7 @@ type kprobeVariableSpecs struct {
 	FilterProtos   *ebpf.VariableSpec `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.VariableSpec `ebpf:"filter_protos_on"`
 	ResolveEnabled *ebpf.VariableSpec `ebpf:"resolve_enabled"`
+	TlsEnabled     *ebpf.VariableSpec `ebpf:"tls_enabled"`
 }
 
 // kprobeObjects contains all objects after they have been loaded into the kernel.
@@ -351,11 +384,13 @@ type kprobeMaps struct {
 	FlowFirst       *ebpf.Map `ebpf:"flow_first"`
 	FlowRole        *ebpf.Map `ebpf:"flow_role"`
 	FlowRtt         *ebpf.Map `ebpf:"flow_rtt"`
+	FlowTunnel      *ebpf.Map `ebpf:"flow_tunnel"`
 	FragPorts       *ebpf.Map `ebpf:"frag_ports"`
 	PktCount        *ebpf.Map `ebpf:"pkt_count"`
 	TcpRcvSeq       *ebpf.Map `ebpf:"tcp_rcv_seq"`
 	TcpSendInflight *ebpf.Map `ebpf:"tcp_send_inflight"`
 	TotalCount      *ebpf.Map `ebpf:"total_count"`
+	TunnelScratch   *ebpf.Map `ebpf:"tunnel_scratch"`
 }
 
 func (m *kprobeMaps) Close() error {
@@ -371,11 +406,13 @@ func (m *kprobeMaps) Close() error {
 		m.FlowFirst,
 		m.FlowRole,
 		m.FlowRtt,
+		m.FlowTunnel,
 		m.FragPorts,
 		m.PktCount,
 		m.TcpRcvSeq,
 		m.TcpSendInflight,
 		m.TotalCount,
+		m.TunnelScratch,
 	)
 }
 
@@ -386,6 +423,7 @@ type kprobeVariables struct {
 	AggregateOnly  *ebpf.Variable `ebpf:"aggregate_only"`
 	ArpEnabled     *ebpf.Variable `ebpf:"arp_enabled"`
 	CgrpfsMagic    *ebpf.Variable `ebpf:"cgrpfs_magic"`
+	ExtEnabled     *ebpf.Variable `ebpf:"ext_enabled"`
 	FilterEnabled  *ebpf.Variable `ebpf:"filter_enabled"`
 	FilterMark     *ebpf.Variable `ebpf:"filter_mark"`
 	FilterMarkMask *ebpf.Variable `ebpf:"filter_mark_mask"`
@@ -398,6 +436,7 @@ type kprobeVariables struct {
 	FilterProtos   *ebpf.Variable `ebpf:"filter_protos"`
 	FilterProtosOn *ebpf.Variable `ebpf:"filter_protos_on"`
 	ResolveEnabled *ebpf.Variable `ebpf:"resolve_enabled"`
+	TlsEnabled     *ebpf.Variable `ebpf:"tls_enabled"`
 }
 
 // kprobePrograms contains all programs after they have been loaded into the kernel.

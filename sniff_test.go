@@ -18,8 +18,15 @@ const (
 //
 // peek is the L4 payload's first bytes (up to L7_PEEK_LEN=12). l4proto is
 // the L4 transport (IPPROTO_TCP for HTTP/TLS, IPPROTO_UDP for DTLS/QUIC).
-// Returns one of the appProto* constants.
-func sniffAppProtoGo(peek []byte, l4proto uint8) uint8 { //nolint:gocyclo,maintidx // mirrors one C function branch for branch
+// Returns one of the appProto* constants. This form passes l7_len 0
+// (unknown), as most cases need no length.
+func sniffAppProtoGo(peek []byte, l4proto uint8) uint8 {
+	return sniffAppProtoLenGo(peek, l4proto, 0)
+}
+
+// sniffAppProtoLenGo is the full mirror: l7len is the L7 payload length of
+// the whole segment or datagram (0 = unknown).
+func sniffAppProtoLenGo(peek []byte, l4proto uint8, l7len uint32) uint8 { //nolint:gocyclo,maintidx,cyclop // mirrors one C function branch for branch
 	if len(peek) < 5 {
 		return appProtoUnknown
 	}
@@ -107,6 +114,39 @@ func sniffAppProtoGo(peek []byte, l4proto uint8) uint8 { //nolint:gocyclo,mainti
 		if len(peek) >= 8 {
 			w2 := uint32(peek[4])<<24 | uint32(peek[5])<<16 | uint32(peek[6])<<8 | uint32(peek[7])
 
+			// Kafka request: BE size + 4 = segment, ApiKey <= 74, ApiVersion <= 20,
+			// correlation id < 65536 except for ApiVersions (18) and Metadata (3).
+			if len(peek) >= 10 && l7len != 0 && w+4 == l7len && b4 == 0 &&
+				peek[5] <= 74 && peek[6] == 0 && peek[7] <= 20 &&
+				((peek[8] == 0 && peek[9] == 0) || peek[5] == 18 || peek[5] == 3) {
+				return appProtoKafka
+			}
+
+			// Kerberos over TCP: BE record length + 4 = segment, tag, SEQUENCE.
+			if len(peek) >= 9 && l7len != 0 && w+4 == l7len && krbTagGo(b4) && derSeqGo(peek[5:]) {
+				return appProtoKerberos
+			}
+
+			// SMB1/2/3 over NetBIOS session service.
+			if peek[0] == 0 && (w2 == 0xFF534D42 || w2 == 0xFE534D42 || w2 == 0xFD534D42) {
+				return appProtoSMB
+			}
+
+			// MySQL server greeting: LE length, seq 0, protocol 10, version digits.
+			myLen := uint32(peek[0]) | uint32(peek[1])<<8 | uint32(peek[2])<<16
+			if peek[3] == 0 && b4 == 0x0a && myLen >= 30 && myLen < 1024 &&
+				(l7len == 0 || myLen+4 == l7len) && peek[5] >= '1' && peek[5] <= '9' &&
+				(peek[6] == '.' || (peek[6] >= '0' && peek[6] <= '9' && peek[7] == '.')) {
+				return appProtoMySQL
+			}
+
+			// Redis RESP request: "*<n>\r\n$".
+			if peek[0] == '*' && peek[1] >= '1' && peek[1] <= '9' &&
+				((peek[2] == '\r' && peek[3] == '\n' && b4 == '$') ||
+					(peek[2] >= '0' && peek[2] <= '9' && peek[3] == '\r' && b4 == '\n' && peek[5] == '$')) {
+				return appProtoRedis
+			}
+
 			// PostgreSQL: bytes[4:8] = v3.0 magic + len in [8, 16MiB), or SSL/GSS magic.
 			if (w2 == 0x00030000 && w > 7 && w < 0x01000000) ||
 				w2 == 0x04D2162F || w2 == 0x04D2162E {
@@ -138,6 +178,13 @@ func sniffAppProtoGo(peek []byte, l4proto uint8) uint8 { //nolint:gocyclo,mainti
 					(peek[3] == 0x06 && peek[6] == 'I' && peek[7] == 's' && len(peek) > 10 && peek[10] == 0x03)) {
 				return appProtoMQTT
 			}
+
+			// MongoDB request: LE length = segment, requestID != 0, responseTo 0.
+			mlen := uint32(peek[0]) | uint32(peek[1])<<8 | uint32(peek[2])<<16 | uint32(peek[3])<<24
+			if len(peek) >= 12 && l7len >= 16 && l7len <= 48<<20 && mlen == l7len && w2 != 0 &&
+				peek[8] == 0 && peek[9] == 0 && peek[10] == 0 && peek[11] == 0 {
+				return appProtoMongoDB
+			}
 		}
 	}
 
@@ -163,6 +210,11 @@ func sniffAppProtoGo(peek []byte, l4proto uint8) uint8 { //nolint:gocyclo,mainti
 		if w == 0x01000000 || w == 0x02000000 || w == 0x03000000 {
 			return appProtoWireGuard
 		}
+
+		// Kerberos over UDP: tag, DER length covering the datagram, SEQUENCE.
+		if krbTagGo(peek[0]) && l7len != 0 && derTotalGo(peek[1:])+1 == l7len && derSeqGo(peek[1:]) {
+			return appProtoKerberos
+		}
 	}
 
 	return appProtoUnknown
@@ -185,6 +237,29 @@ func dnp3CRCGo(b []byte) uint16 {
 	}
 
 	return ^crc
+}
+
+// krbTagGo mirrors krb_tag.
+func krbTagGo(t uint8) bool { return (t >= 0x6a && t <= 0x6d) || t == 0x7e }
+
+// derSeqGo mirrors der_seq. b has at least 4 bytes wherever it is called.
+func derSeqGo(b []byte) bool {
+	return (b[0] < 0x80 && b[1] == 0x30) || (b[0] == 0x81 && b[2] == 0x30) ||
+		(b[0] == 0x82 && b[3] == 0x30)
+}
+
+// derTotalGo mirrors der_total.
+func derTotalGo(b []byte) uint32 {
+	switch {
+	case b[0] < 0x80:
+		return 1 + uint32(b[0])
+	case b[0] == 0x81:
+		return 2 + uint32(b[1])
+	case b[0] == 0x82:
+		return 3 + (uint32(b[1])<<8 | uint32(b[2]))
+	}
+
+	return 0
 }
 
 // iec104TypeOKGo mirrors iec104_type_ok.
@@ -531,5 +606,57 @@ func TestDNP3CRCCheckValue(t *testing.T) {
 
 	if got := dnp3CRCGo([]byte("123456789")); got != 0xEA82 {
 		t.Errorf("CRC-16/DNP check = %04x, want ea82", got)
+	}
+}
+
+// The length-checked signatures: each frame with the payload length its own
+// field declares, then the same frame with a length that does not match.
+func TestSniffAppProtoLengthPrefixed(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		in    []byte
+		l4    uint8
+		l7len uint32
+		want  uint8
+	}{
+		{"MySQL greeting", []byte{0x4A, 0x00, 0x00, 0x00, 0x0A, '8', '.', '0', '.', '3', '6', 0x00}, ipprotoTCP, 78, appProtoMySQL},
+		{"MySQL MariaDB", []byte{0x5B, 0x00, 0x00, 0x00, 0x0A, '5', '.', '5', '.', '5', '-', '1'}, ipprotoTCP, 95, appProtoMySQL},
+		{"MySQL 10.x", []byte{0x5B, 0x00, 0x00, 0x00, 0x0A, '1', '1', '.', '4', '.', '2', '-'}, ipprotoTCP, 0, appProtoMySQL},
+		{"MySQL wrong length", []byte{0x4A, 0x00, 0x00, 0x00, 0x0A, '8', '.', '0', '.', '3', '6', 0x00}, ipprotoTCP, 1448, appProtoUnknown},
+		{"MySQL seq 1", []byte{0x4A, 0x00, 0x00, 0x01, 0x0A, '8', '.', '0', '.', '3', '6', 0x00}, ipprotoTCP, 78, appProtoUnknown},
+		{"Redis SET", []byte("*3\r\n$3\r\nSET\r"), ipprotoTCP, 31, appProtoRedis},
+		{"Redis n>=10", []byte("*12\r\n$4\r\nHSE"), ipprotoTCP, 0, appProtoRedis},
+		{"Redis no bulk", []byte("*3\r\n:3\r\nSET\r"), ipprotoTCP, 31, appProtoUnknown},
+		{"Redis on UDP", []byte("*3\r\n$3\r\nSET\r"), ipprotoUDP, 31, appProtoUnknown},
+		{"Kafka ApiVersions", []byte{0x00, 0x00, 0x00, 0x1C, 0x00, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01}, ipprotoTCP, 32, appProtoKafka},
+		{"Kafka Metadata big corr", []byte{0x00, 0x00, 0x00, 0x30, 0x00, 0x03, 0x00, 0x09, 0x7A, 0x1B, 0x2C, 0x3D}, ipprotoTCP, 52, appProtoKafka},
+		{"Kafka Produce big corr", []byte{0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x09, 0x7A, 0x1B, 0x2C, 0x3D}, ipprotoTCP, 52, appProtoUnknown},
+		{"Kafka length unknown", []byte{0x00, 0x00, 0x00, 0x1C, 0x00, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01}, ipprotoTCP, 0, appProtoUnknown},
+		{"Kafka wrong length", []byte{0x00, 0x00, 0x00, 0x1C, 0x00, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01}, ipprotoTCP, 28, appProtoUnknown},
+		{"MongoDB OP_MSG", []byte{0x3D, 0x01, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, ipprotoTCP, 317, appProtoMongoDB},
+		{"MongoDB reply", []byte{0x3D, 0x01, 0x00, 0x00, 0x2B, 0x00, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x00}, ipprotoTCP, 317, appProtoUnknown},
+		{"MongoDB wrong length", []byte{0x3D, 0x01, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, ipprotoTCP, 1448, appProtoUnknown},
+		{"MongoDB short peek", []byte{0x3D, 0x01, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x00}, ipprotoTCP, 317, appProtoUnknown},
+		{"SMB2", []byte{0x00, 0x00, 0x00, 0x66, 0xFE, 'S', 'M', 'B', 0x40, 0x00, 0x01, 0x00}, ipprotoTCP, 106, appProtoSMB},
+		{"SMB1", []byte{0x00, 0x00, 0x00, 0x2F, 0xFF, 'S', 'M', 'B', 0x72, 0x00, 0x00, 0x00}, ipprotoTCP, 0, appProtoSMB},
+		{"SMB3 transform", []byte{0x00, 0x00, 0x01, 0x00, 0xFD, 'S', 'M', 'B', 0x00, 0x00, 0x00, 0x00}, ipprotoTCP, 0, appProtoSMB},
+		{"SMB bad NetBIOS type", []byte{0x85, 0x00, 0x00, 0x66, 0xFE, 'S', 'M', 'B', 0x40, 0x00, 0x01, 0x00}, ipprotoTCP, 0, appProtoUnknown},
+		{"Kerberos TCP AS-REQ", []byte{0x00, 0x00, 0x00, 0xC8, 0x6A, 0x81, 0xC5, 0x30, 0x81, 0xC2, 0xA1, 0x03}, ipprotoTCP, 204, appProtoKerberos},
+		{"Kerberos TCP short form", []byte{0x00, 0x00, 0x00, 0x50, 0x7E, 0x4E, 0x30, 0x4C, 0xA0, 0x03, 0x02, 0x01}, ipprotoTCP, 84, appProtoKerberos},
+		{"Kerberos TCP no SEQUENCE", []byte{0x00, 0x00, 0x00, 0xC8, 0x6A, 0x81, 0xC5, 0x31, 0x81, 0xC2, 0xA1, 0x03}, ipprotoTCP, 204, appProtoUnknown},
+		{"Kerberos UDP AS-REQ", []byte{0x6A, 0x81, 0xC5, 0x30, 0x81, 0xC2, 0xA1, 0x03, 0x02, 0x01, 0x05, 0xA2}, ipprotoUDP, 200, appProtoKerberos},
+		{"Kerberos UDP long form", []byte{0x6B, 0x82, 0x05, 0xD0, 0x30, 0x82, 0x05, 0xCC, 0xA0, 0x03, 0x02, 0x01}, ipprotoUDP, 1492, appProtoKerberos},
+		{"Kerberos UDP wrong length", []byte{0x6A, 0x81, 0xC5, 0x30, 0x81, 0xC2, 0xA1, 0x03, 0x02, 0x01, 0x05, 0xA2}, ipprotoUDP, 199, appProtoUnknown},
+		{"Kerberos UDP bad tag", []byte{0x6E, 0x81, 0xC5, 0x30, 0x81, 0xC2, 0xA1, 0x03, 0x02, 0x01, 0x05, 0xA2}, ipprotoUDP, 200, appProtoUnknown},
+		// PostgreSQL still wins over Kafka on its own length convention.
+		{"PostgreSQL startup", []byte{0x00, 0x00, 0x00, 0x65, 0x00, 0x03, 0x00, 0x00, 0x75, 0x73, 0x65, 0x72}, ipprotoTCP, 101, appProtoPostgres},
+	}
+
+	for _, c := range cases {
+		if got := sniffAppProtoLenGo(c.in, c.l4, c.l7len); got != c.want {
+			t.Errorf("%s: got %d (%s), want %d (%s)", c.name, got, appProtoToString(got), c.want, appProtoToString(c.want))
+		}
 	}
 }

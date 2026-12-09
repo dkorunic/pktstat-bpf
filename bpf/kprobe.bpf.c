@@ -42,33 +42,6 @@ attribute_sender(struct sk_buff *skb, statkey *key) {
   key->cgroupid = get_current_cgroup_id();
 }
 
-// --resolve scratch: a kprobe context carries no packet to append, so the
-// message (a DNS answer or a TLS ClientHello) is copied here first (too big
-// for the 512-byte BPF stack).
-struct dns_copy {
-  dns_event ev;
-  __u8 msg[TLS_HELLO_MAX];
-};
-
-struct {
-  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-  __uint(max_entries, 1);
-  __type(key, __u32);
-  __type(value, struct dns_copy);
-} dns_scratch SEC(".maps");
-
-_Static_assert((TLS_HELLO_MAX & (TLS_HELLO_MAX - 1)) == 0,
-               "copy_len_bound masks with TLS_HELLO_MAX - 1");
-
-// copy_len_bound restates a length already clamped below TLS_HELLO_MAX as
-// a mask, the one bound every verifier tracks: 5.4-5.8 lose the clamp's
-// compare and then reject the dns_copy read as unbounded. The barrier keeps
-// clang from dropping the AND as redundant.
-static inline __attribute__((always_inline)) __u32 copy_len_bound(__u32 len) {
-  barrier_var(len);
-  return len & (TLS_HELLO_MAX - 1);
-}
-
 // Before 6.4 the iov_iter iovec pointer was named iov, not __iov.
 struct iov_iter___pre64 {
   const struct iovec *iov;
@@ -138,12 +111,12 @@ sniff_tcp_sendmsg(void *ctx, struct msghdr *msg, size_t size,
     return;
   }
 
-  if (!l7_store(&fk, buf, peek, IPPROTO_TCP)) {
+  if (!l7_store(&fk, buf, peek, IPPROTO_TCP, (__u32)size)) {
     return;
   }
 
-  // --resolve: copy the ClientHello out for its SNI; key is src = local, so
-  // dstip is the server.
+  // Copy the hello out: a ClientHello for its SNI (--resolve), or a local
+  // server's ServerHello (--tls).
   __u32 zero = 0;
   struct dns_copy *c = bpf_map_lookup_elem(&dns_scratch, &zero);
   if (!c) {
@@ -157,7 +130,7 @@ sniff_tcp_sendmsg(void *ctx, struct msghdr *msg, size_t size,
   c->ev.off = 0;
   c->ev.len = (__u16)len;
   c->ev.kind = NAME_EV_TLS;
-  c->ev.addr = key->dstip;
+  c->ev.fk = fk;
   bpf_perf_event_output(ctx, &dns_events, BPF_F_CURRENT_CPU, c,
                         sizeof(c->ev) + len);
 }
@@ -224,7 +197,7 @@ dns_track_skb(void *ctx, struct sk_buff *skb, const statkey *key) {
   c->ev.off = 0;
   c->ev.len = (__u16)len;
   c->ev.kind = NAME_EV_DNS;
-  __builtin_memset(&c->ev.addr, 0, sizeof(c->ev.addr));
+  __builtin_memset(&c->ev.fk, 0, sizeof(c->ev.fk));
   bpf_perf_event_output(ctx, &dns_events, BPF_F_CURRENT_CPU, c,
                         sizeof(c->ev) + len);
 }
@@ -380,7 +353,7 @@ int BPF_KPROBE(ip_send_skb, struct net *net, struct sk_buff *skb) {
   update_val(&key, msglen);
 
   __u16 th_off = BPF_CORE_READ(skb, transport_header);
-  detect_and_cache_l7_skb(skb, (__u32)th_off + (__u32)sizeof(struct udphdr),
+  detect_and_cache_l7_skb(ctx, skb, (__u32)th_off + (__u32)sizeof(struct udphdr),
                           &key);
   dns_track_skb(ctx, skb, &key);
 
@@ -414,7 +387,7 @@ int BPF_KPROBE(ip6_send_skb, struct sk_buff *skb) {
   update_val(&key, msglen);
 
   __u16 th_off = BPF_CORE_READ(skb, transport_header);
-  detect_and_cache_l7_skb(skb, (__u32)th_off + (__u32)sizeof(struct udphdr),
+  detect_and_cache_l7_skb(ctx, skb, (__u32)th_off + (__u32)sizeof(struct udphdr),
                           &key);
   dns_track_skb(ctx, skb, &key);
 
@@ -446,7 +419,7 @@ int BPF_KPROBE(skb_consume_udp, struct sock *sk, struct sk_buff *skb, int len) {
   update_val(&key, len);
 
   __u16 th_off = BPF_CORE_READ(skb, transport_header);
-  detect_and_cache_l7_skb(skb, (__u32)th_off + (__u32)sizeof(struct udphdr),
+  detect_and_cache_l7_skb(ctx, skb, (__u32)th_off + (__u32)sizeof(struct udphdr),
                           &key);
   dns_track_skb(ctx, skb, &key);
 
@@ -502,7 +475,7 @@ int BPF_KPROBE(ip_local_out, struct net *net, struct sock *sk,
 
   size_t msglen = process_l4_skb(skb, &key, ETH_P_IP, false);
   if (unlikely(msglen == 0)) {
-    sniff_tcp_skb(skb, ETH_P_IP);
+    sniff_tcp_skb(ctx, skb, ETH_P_IP);
     return 0;
   }
 
@@ -528,7 +501,7 @@ int BPF_KPROBE(ip6_local_out, struct net *net, struct sock *sk,
 
   size_t msglen = process_l4_skb(skb, &key, ETH_P_IPV6, false);
   if (unlikely(msglen == 0)) {
-    sniff_tcp_skb(skb, ETH_P_IPV6);
+    sniff_tcp_skb(ctx, skb, ETH_P_IPV6);
     return 0;
   }
 
@@ -611,7 +584,7 @@ int BPF_KPROBE(ip_rcv, struct sk_buff *skb, struct net_device *dev,
 
   size_t msglen = process_l4_skb(skb, &key, ETH_P_IP, false);
   if (unlikely(msglen == 0)) {
-    sniff_tcp_skb(skb, ETH_P_IP);
+    sniff_tcp_skb(ctx, skb, ETH_P_IP);
     return 0;
   }
 
@@ -636,7 +609,7 @@ int BPF_KPROBE(ipv6_rcv, struct sk_buff *skb, struct net_device *dev,
 
   size_t msglen = process_l4_skb(skb, &key, ETH_P_IPV6, false);
   if (unlikely(msglen == 0)) {
-    sniff_tcp_skb(skb, ETH_P_IPV6);
+    sniff_tcp_skb(ctx, skb, ETH_P_IPV6);
     return 0;
   }
 

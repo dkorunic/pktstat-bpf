@@ -29,8 +29,9 @@ const (
 var (
 	ifname, xdpMode, useCGroup, aggregateBy, exitOver, exitOverPPS             *string
 	filterHost, filterPort, filterProto, filterNetns, filterMark, metricsAddr  *string
+	netNamesFile                                                               *string
 	jsonOutput, version, help, useXDP, useKProbes, enableTUI, noARP, aggregate *bool
-	useDrops, trackNAT, resolveFlag, bpfStats                                  *bool
+	useDrops, trackNAT, resolveFlag, bpfStats, communityIDFlag, tlsFlag        *bool
 	timeout, refresh, interval                                                 *time.Duration
 	maxEntries, topN                                                           *uint
 	xdpAttachFlags                                                             link.XDPAttachFlags
@@ -46,6 +47,12 @@ var (
 
 	// resolving: --resolve, and rows to put the names on (not a bare total).
 	resolving bool
+
+	// withCommunityID is --community-id, a plain bool like dropsView.
+	withCommunityID bool
+
+	// tlsInfoOn: --tls, and rows to put the result on.
+	tlsInfoOn bool
 )
 
 // envVarPrefix namespaces flag environment variables: --max-entries is read
@@ -100,6 +107,10 @@ func parseFlags() {
 	filterNetns = fs.StringLong("netns", "",
 		"only count these comma-separated network namespaces: /run/netns names, inode numbers or "+
 			"/proc/PID/ns/net paths (--kprobes, --cgroup, --drops)")
+	netNamesFile = fs.StringLong("netnames", "",
+		"name address ranges from FILE (lines of \"name cidr [cidr...]\") for the srcnetname, dstnetname and netnamepair aggregate keys")
+	communityIDFlag = fs.BoolLong("community-id", "add each flow's Community ID (as Zeek, Suricata and Elastic compute it) to the output")
+	tlsFlag = fs.BoolLong("tls", "show the TLS version and cipher each flow negotiated, and its ALPN protocol up to TLS 1.2, from the ServerHello")
 	resolveFlag = fs.BoolLong("resolve", "name hosts from the DNS answers and TLS SNI seen in the captured traffic (no lookups are made)")
 	bpfStats = fs.BoolLong("bpf-stats", "report the run time of pktstat-bpf's own eBPF programs at exit and under --metrics (kernel 5.8+)")
 	trackNAT = fs.BoolLong("nat", "annotate flows with their NAT translation (kprobe on nf_nat_manip_pkt; needs the nf_nat module)")
@@ -155,6 +166,10 @@ func parseFlags() {
 	}
 
 	dropsView = *useDrops
+
+	loadNetNames()
+
+	withCommunityID = *communityIDFlag
 
 	validateModeFlags()
 
@@ -230,6 +245,7 @@ func parseFlags() {
 	}
 
 	resolving = *resolveFlag && !aggregateTotalsOnly()
+	tlsInfoOn = *tlsFlag && !aggregateTotalsOnly()
 }
 
 // validateModeFlags rejects filters the selected capture mode cannot apply
@@ -259,4 +275,27 @@ func validateModeFlags() {
 // cgroup capture, unless --drops took precedence over them.
 func processInfoMode() bool {
 	return !dropsView && (*useKProbes || *useCGroup != "")
+}
+
+// loadNetNames reads the --netnames file, if any, into netNames.
+func loadNetNames() {
+	if *netNamesFile == "" {
+		if strings.Contains(*aggregateBy, "netname") {
+			fatalFlagf("--aggregate-by %s needs --netnames", *aggregateBy)
+		}
+
+		return
+	}
+
+	f, err := os.Open(*netNamesFile)
+	if err != nil {
+		fatalFlagf("invalid --netnames: %v", err)
+	}
+
+	netNames, err = parseNetNames(f)
+	_ = f.Close()
+
+	if err != nil {
+		fatalFlagf("invalid --netnames %s: %v", *netNamesFile, err)
+	}
 }

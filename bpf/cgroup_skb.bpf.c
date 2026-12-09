@@ -77,7 +77,7 @@ process_cgroup_skb(struct __sk_buff *skb, __u8 dir) {
   }
 
   key.dir = dir;
-  update_val_flags(&key, pkt_len, pc.tcp_flags);
+  update_val_flags(&key, pkt_len, pc.tcp_flags, pc.ttl, pc.tos);
   skb_record_srtt(skb, &key);
 }
 

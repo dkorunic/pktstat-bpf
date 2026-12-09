@@ -243,6 +243,12 @@ const (
 	appProtoDNP3      uint8 = 11
 	appProtoOPCUA     uint8 = 12
 	appProtoIEC104    uint8 = 13
+	appProtoMySQL     uint8 = 14
+	appProtoRedis     uint8 = 15
+	appProtoKafka     uint8 = 16
+	appProtoMongoDB   uint8 = 17
+	appProtoSMB       uint8 = 18
+	appProtoKerberos  uint8 = 19
 )
 
 // appProtoNames maps the app-proto enum to display strings. Unknown
@@ -262,6 +268,12 @@ var appProtoNames = [...]string{
 	appProtoDNP3:      "DNP3",
 	appProtoOPCUA:     "OPC-UA",
 	appProtoIEC104:    "IEC104",
+	appProtoMySQL:     "MySQL",
+	appProtoRedis:     "Redis",
+	appProtoKafka:     "Kafka",
+	appProtoMongoDB:   "MongoDB",
+	appProtoSMB:       "SMB",
+	appProtoKerberos:  "Kerberos",
 }
 
 // appProtoToString returns the display name for an L7 app-proto identifier.

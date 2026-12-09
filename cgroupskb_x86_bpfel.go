@@ -13,6 +13,19 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type cgroupSkbDnsCopy struct {
+	_  structs.HostLayout
+	Ev struct {
+		_    structs.HostLayout
+		Off  uint32
+		Len  uint16
+		Kind uint8
+		Pad  uint8
+		Fk   cgroupSkbFlowkey
+	}
+	Msg [2048]uint8
+}
+
 type cgroupSkbDnsinfo struct {
 	_            structs.HostLayout
 	LatencySumNs uint64
@@ -140,8 +153,39 @@ type cgroupSkbStatvalue struct {
 	Packets  uint64
 	Bytes    uint64
 	TcpFlags uint8
-	Pad      [3]uint8
+	TtlMin   uint8
+	TtlMax   uint8
+	Ipmeta   uint8
 	LastSeen uint32
+}
+
+type cgroupSkbTunnelScratchT struct {
+	_   structs.HostLayout
+	Fk  cgroupSkbFlowkey
+	Ti  cgroupSkbTunnelinfo
+	Buf [40]uint8
+}
+
+type cgroupSkbTunnelinfo struct {
+	_     structs.HostLayout
+	Srcip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	Dstip struct {
+		_    structs.HostLayout
+		In6U struct {
+			_       structs.HostLayout
+			U6Addr8 [16]uint8
+		}
+	}
+	SrcPort uint16
+	DstPort uint16
+	Proto   uint8
+	Vni     [3]uint8
 }
 
 // Names of all BPF objects in the ELF.
@@ -150,14 +194,17 @@ type cgroupSkbStatvalue struct {
 const (
 	cgroupSkbMapDnsEvents          = "dns_events"
 	cgroupSkbMapDnsPending         = "dns_pending"
+	cgroupSkbMapDnsScratch         = "dns_scratch"
 	cgroupSkbMapFlowAppProto       = "flow_app_proto"
 	cgroupSkbMapFlowDns            = "flow_dns"
 	cgroupSkbMapFlowFirst          = "flow_first"
 	cgroupSkbMapFlowRtt            = "flow_rtt"
+	cgroupSkbMapFlowTunnel         = "flow_tunnel"
 	cgroupSkbMapFragPorts          = "frag_ports"
 	cgroupSkbMapPktCount           = "pkt_count"
 	cgroupSkbMapSockInfo           = "sock_info"
 	cgroupSkbMapTotalCount         = "total_count"
+	cgroupSkbMapTunnelScratch      = "tunnel_scratch"
 	cgroupSkbProgCgroupSkbEgress   = "cgroup_skb_egress"
 	cgroupSkbProgCgroupSkbIngress  = "cgroup_skb_ingress"
 	cgroupSkbProgCgroupSockCreate  = "cgroup_sock_create"
@@ -165,6 +212,7 @@ const (
 	cgroupSkbVarAggregateOnly      = "aggregate_only"
 	cgroupSkbVarArpEnabled         = "arp_enabled"
 	cgroupSkbVarCgrpfsMagic        = "cgrpfs_magic"
+	cgroupSkbVarExtEnabled         = "ext_enabled"
 	cgroupSkbVarFilterEnabled      = "filter_enabled"
 	cgroupSkbVarFilterMark         = "filter_mark"
 	cgroupSkbVarFilterMarkMask     = "filter_mark_mask"
@@ -179,6 +227,7 @@ const (
 	cgroupSkbVarResolveEnabled     = "resolve_enabled"
 	cgroupSkbVarSockCookieOk       = "sock_cookie_ok"
 	cgroupSkbVarTaskHelperOk       = "task_helper_ok"
+	cgroupSkbVarTlsEnabled         = "tls_enabled"
 )
 
 // loadCgroupSkb returns the embedded CollectionSpec for cgroupSkb.
@@ -233,16 +282,19 @@ type cgroupSkbProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type cgroupSkbMapSpecs struct {
-	DnsEvents    *ebpf.MapSpec `ebpf:"dns_events"`
-	DnsPending   *ebpf.MapSpec `ebpf:"dns_pending"`
-	FlowAppProto *ebpf.MapSpec `ebpf:"flow_app_proto"`
-	FlowDns      *ebpf.MapSpec `ebpf:"flow_dns"`
-	FlowFirst    *ebpf.MapSpec `ebpf:"flow_first"`
-	FlowRtt      *ebpf.MapSpec `ebpf:"flow_rtt"`
-	FragPorts    *ebpf.MapSpec `ebpf:"frag_ports"`
-	PktCount     *ebpf.MapSpec `ebpf:"pkt_count"`
-	SockInfo     *ebpf.MapSpec `ebpf:"sock_info"`
-	TotalCount   *ebpf.MapSpec `ebpf:"total_count"`
+	DnsEvents     *ebpf.MapSpec `ebpf:"dns_events"`
+	DnsPending    *ebpf.MapSpec `ebpf:"dns_pending"`
+	DnsScratch    *ebpf.MapSpec `ebpf:"dns_scratch"`
+	FlowAppProto  *ebpf.MapSpec `ebpf:"flow_app_proto"`
+	FlowDns       *ebpf.MapSpec `ebpf:"flow_dns"`
+	FlowFirst     *ebpf.MapSpec `ebpf:"flow_first"`
+	FlowRtt       *ebpf.MapSpec `ebpf:"flow_rtt"`
+	FlowTunnel    *ebpf.MapSpec `ebpf:"flow_tunnel"`
+	FragPorts     *ebpf.MapSpec `ebpf:"frag_ports"`
+	PktCount      *ebpf.MapSpec `ebpf:"pkt_count"`
+	SockInfo      *ebpf.MapSpec `ebpf:"sock_info"`
+	TotalCount    *ebpf.MapSpec `ebpf:"total_count"`
+	TunnelScratch *ebpf.MapSpec `ebpf:"tunnel_scratch"`
 }
 
 // cgroupSkbVariableSpecs contains global variables before they are loaded into the kernel.
@@ -252,6 +304,7 @@ type cgroupSkbVariableSpecs struct {
 	AggregateOnly  *ebpf.VariableSpec `ebpf:"aggregate_only"`
 	ArpEnabled     *ebpf.VariableSpec `ebpf:"arp_enabled"`
 	CgrpfsMagic    *ebpf.VariableSpec `ebpf:"cgrpfs_magic"`
+	ExtEnabled     *ebpf.VariableSpec `ebpf:"ext_enabled"`
 	FilterEnabled  *ebpf.VariableSpec `ebpf:"filter_enabled"`
 	FilterMark     *ebpf.VariableSpec `ebpf:"filter_mark"`
 	FilterMarkMask *ebpf.VariableSpec `ebpf:"filter_mark_mask"`
@@ -266,6 +319,7 @@ type cgroupSkbVariableSpecs struct {
 	ResolveEnabled *ebpf.VariableSpec `ebpf:"resolve_enabled"`
 	SockCookieOk   *ebpf.VariableSpec `ebpf:"sock_cookie_ok"`
 	TaskHelperOk   *ebpf.VariableSpec `ebpf:"task_helper_ok"`
+	TlsEnabled     *ebpf.VariableSpec `ebpf:"tls_enabled"`
 }
 
 // cgroupSkbObjects contains all objects after they have been loaded into the kernel.
@@ -288,30 +342,36 @@ func (o *cgroupSkbObjects) Close() error {
 //
 // It can be passed to loadCgroupSkbObjects or ebpf.CollectionSpec.LoadAndAssign.
 type cgroupSkbMaps struct {
-	DnsEvents    *ebpf.Map `ebpf:"dns_events"`
-	DnsPending   *ebpf.Map `ebpf:"dns_pending"`
-	FlowAppProto *ebpf.Map `ebpf:"flow_app_proto"`
-	FlowDns      *ebpf.Map `ebpf:"flow_dns"`
-	FlowFirst    *ebpf.Map `ebpf:"flow_first"`
-	FlowRtt      *ebpf.Map `ebpf:"flow_rtt"`
-	FragPorts    *ebpf.Map `ebpf:"frag_ports"`
-	PktCount     *ebpf.Map `ebpf:"pkt_count"`
-	SockInfo     *ebpf.Map `ebpf:"sock_info"`
-	TotalCount   *ebpf.Map `ebpf:"total_count"`
+	DnsEvents     *ebpf.Map `ebpf:"dns_events"`
+	DnsPending    *ebpf.Map `ebpf:"dns_pending"`
+	DnsScratch    *ebpf.Map `ebpf:"dns_scratch"`
+	FlowAppProto  *ebpf.Map `ebpf:"flow_app_proto"`
+	FlowDns       *ebpf.Map `ebpf:"flow_dns"`
+	FlowFirst     *ebpf.Map `ebpf:"flow_first"`
+	FlowRtt       *ebpf.Map `ebpf:"flow_rtt"`
+	FlowTunnel    *ebpf.Map `ebpf:"flow_tunnel"`
+	FragPorts     *ebpf.Map `ebpf:"frag_ports"`
+	PktCount      *ebpf.Map `ebpf:"pkt_count"`
+	SockInfo      *ebpf.Map `ebpf:"sock_info"`
+	TotalCount    *ebpf.Map `ebpf:"total_count"`
+	TunnelScratch *ebpf.Map `ebpf:"tunnel_scratch"`
 }
 
 func (m *cgroupSkbMaps) Close() error {
 	return _CgroupSkbClose(
 		m.DnsEvents,
 		m.DnsPending,
+		m.DnsScratch,
 		m.FlowAppProto,
 		m.FlowDns,
 		m.FlowFirst,
 		m.FlowRtt,
+		m.FlowTunnel,
 		m.FragPorts,
 		m.PktCount,
 		m.SockInfo,
 		m.TotalCount,
+		m.TunnelScratch,
 	)
 }
 
@@ -322,6 +382,7 @@ type cgroupSkbVariables struct {
 	AggregateOnly  *ebpf.Variable `ebpf:"aggregate_only"`
 	ArpEnabled     *ebpf.Variable `ebpf:"arp_enabled"`
 	CgrpfsMagic    *ebpf.Variable `ebpf:"cgrpfs_magic"`
+	ExtEnabled     *ebpf.Variable `ebpf:"ext_enabled"`
 	FilterEnabled  *ebpf.Variable `ebpf:"filter_enabled"`
 	FilterMark     *ebpf.Variable `ebpf:"filter_mark"`
 	FilterMarkMask *ebpf.Variable `ebpf:"filter_mark_mask"`
@@ -336,6 +397,7 @@ type cgroupSkbVariables struct {
 	ResolveEnabled *ebpf.Variable `ebpf:"resolve_enabled"`
 	SockCookieOk   *ebpf.Variable `ebpf:"sock_cookie_ok"`
 	TaskHelperOk   *ebpf.Variable `ebpf:"task_helper_ok"`
+	TlsEnabled     *ebpf.Variable `ebpf:"tls_enabled"`
 }
 
 // cgroupSkbPrograms contains all programs after they have been loaded into the kernel.
