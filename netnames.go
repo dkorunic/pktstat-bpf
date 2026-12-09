@@ -25,6 +25,9 @@ import (
 // netNameCacheMax bounds the per-address memo; reset wholesale when full.
 const netNameCacheMax = 1 << 16
 
+// mappedV4Bits is the ::ffff:0:0/96 prefix of an IPv4-mapped IPv6 address.
+const mappedV4Bits = 96
+
 type netNamePrefix struct {
 	name string
 	p    netip.Prefix
@@ -71,6 +74,11 @@ func parseNetNames(r io.Reader) (*netNameTable, error) {
 				}
 
 				p = netip.PrefixFrom(a, a.BitLen())
+			}
+
+			// Lookups unmap addresses, so an IPv4-mapped range must too.
+			if a := p.Addr(); a.Is4In6() && p.Bits() >= mappedV4Bits {
+				p = netip.PrefixFrom(a.Unmap(), p.Bits()-mappedV4Bits)
 			}
 
 			t.prefixes = append(t.prefixes, netNamePrefix{name: f[0], p: p.Masked()})

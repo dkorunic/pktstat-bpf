@@ -83,6 +83,12 @@ func parseServerHello(rec []byte) (tlsInfo, bool) {
 		return ti, true // no extensions (TLS 1.2 and older may omit them)
 	}
 
+	// Bound the walk by the declared length: in TLS 1.2 the Certificate
+	// message usually follows in the same record.
+	if n := int(binary.BigEndian.Uint16(b)) + tlsLen16; n < len(b) {
+		b = b[:n]
+	}
+
 	b = b[tlsLen16:]
 
 	for len(b) >= 4 {

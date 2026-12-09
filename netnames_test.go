@@ -20,6 +20,7 @@ func TestNetNames(t *testing.T) {
 private 10.0.0.0/8 192.168.0.0/16 fc00::/7
 office  10.1.0.0/16   # more specific than private
 dns     1.1.1.1
+mapped  ::ffff:172.16.0.0/108 # IPv4 range in mapped form
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -32,6 +33,7 @@ dns     1.1.1.1
 		{"fd00::1", "private"},
 		{"1.1.1.1", "dns"}, // bare address = host route
 		{"8.8.8.8", ""},
+		{"172.16.5.5", "mapped"},
 	} {
 		// Twice: the second answer comes from the memo.
 		for range 2 {

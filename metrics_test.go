@@ -107,23 +107,26 @@ func TestFormatProgStats(t *testing.T) {
 	}
 }
 
-func TestFormatNamesLost(t *testing.T) { //nolint:paralleltest // sets the package-level resolving
-	saved := resolving
+func TestFormatNamesLost(t *testing.T) { //nolint:paralleltest // sets the package-level resolving, tlsInfoOn
+	saved, savedTLS := resolving, tlsInfoOn
 
-	t.Cleanup(func() { resolving = saved; namesLost.Store(0) })
+	t.Cleanup(func() { resolving, tlsInfoOn = saved, savedTLS; namesLost.Store(0) })
 
-	resolving = false
+	resolving, tlsInfoOn = false, false
 
 	if got := formatNamesLost(); got != "" {
-		t.Errorf("without --resolve: %q", got)
+		t.Errorf("without --resolve/--tls: %q", got)
 	}
-
-	resolving = true
 
 	namesLost.Store(3)
 
-	if got := formatNamesLost(); !strings.Contains(got, "pktstat_resolve_events_lost_total 3\n") {
-		t.Errorf("got %q", got)
+	// --tls alone reads the same event buffer, so it can lose events too.
+	for _, on := range [][2]bool{{true, false}, {false, true}} {
+		resolving, tlsInfoOn = on[0], on[1]
+
+		if got := formatNamesLost(); !strings.Contains(got, "pktstat_resolve_events_lost_total 3\n") {
+			t.Errorf("resolve=%v tls=%v: got %q", on[0], on[1], got)
+		}
 	}
 }
 

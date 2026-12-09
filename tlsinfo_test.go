@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -107,6 +108,13 @@ func TestParseServerHello(t *testing.T) {
 
 		if name := tlsCipherName(ti.Cipher); !strings.HasPrefix(name, "TLS_") {
 			t.Errorf("%s: cipher %q (%#04x)", c.name, name, ti.Cipher)
+		}
+
+		// Bytes after the extensions (the Certificate message, in TLS 1.2)
+		// are not extensions, even when they look like an ALPN one.
+		trailer := []byte{0, tlsExtALPN, 0, 5, 0, 3, 2, 'x', 'y'}
+		if ti, _ := parseServerHello(append(slices.Clone(rec), trailer...)); ti.ALPN != c.wantALPN {
+			t.Errorf("%s: ALPN %q read past the extensions, want %q", c.name, ti.ALPN, c.wantALPN)
 		}
 
 		// Cut anywhere, it must not panic; a cut inside the fixed part fails.

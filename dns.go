@@ -472,14 +472,14 @@ func startResolver(m *ebpf.Map) func() {
 // formatNamesLost renders the lost-event counter for --metrics, under
 // --resolve only.
 func formatNamesLost() string {
-	if !resolving {
+	if !resolving && !tlsInfoOn {
 		return ""
 	}
 
 	var sb strings.Builder
 
 	writeHeader(&sb, "pktstat_resolve_events_lost_total", "counter",
-		"DNS answers and TLS ClientHellos --resolve lost to a full perf buffer.")
+		"DNS answers and TLS hellos --resolve/--tls lost to a full perf buffer.")
 	writeSample(&sb, "pktstat_resolve_events_lost_total", "", "", namesLost.Load())
 
 	return sb.String()

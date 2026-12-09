@@ -74,8 +74,33 @@ static __attribute__((noinline)) __u8 drop_parse(struct sk_buff *skb,
     key->srcip = ih.saddr;
     key->dstip = ih.daddr;
     ip_proto = ih.nexthdr;
-    key->proto = ip_proto;
     l4 = (__u32)nh + sizeof(ih);
+
+    // Walk up to 2 extension headers, as process_ip6 / process_l4_skb do,
+    // so MLD (hop-by-hop), fragments and SRv6 count under their real L4.
+#pragma unroll 2
+    for (int i = 0; i < 2; i++) {
+      if (likely(ip_proto != IPPROTO_HOPOPTS && ip_proto != IPPROTO_ROUTING &&
+                 ip_proto != IPPROTO_FRAGMENT && ip_proto != IPPROTO_DSTOPTS)) {
+        break;
+      }
+      __u8 ext[4];
+      if (l4 + sizeof(ext) > tail ||
+          bpf_probe_read_kernel(ext, sizeof(ext), head + l4) != 0) {
+        break; // count under the extension header itself
+      }
+      if (ip_proto == IPPROTO_FRAGMENT) {
+        if ((((__u16)ext[2] << 8) | ext[3]) & IP6_FRAG_OFFSET_MASK) {
+          key->proto = ext[0];
+          return 0; // non-first fragment: no L4 header
+        }
+        l4 += 8;
+      } else {
+        l4 += ((__u32)ext[1] + 1) * 8;
+      }
+      ip_proto = ext[0];
+    }
+    key->proto = ip_proto;
     break;
   }
   case ETH_P_ARP:

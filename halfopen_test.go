@@ -43,11 +43,17 @@ func TestIsHalfOpen(t *testing.T) {
 func TestHalfOpenSummary(t *testing.T) {
 	t.Parallel()
 
-	rows := make([]statEntry, 0, 106)
+	rows := make([]statEntry, 0, 131)
 
 	// A port scan: one source, 25 ports on one host.
 	for p := range uint16(25) {
 		rows = append(rows, synRow("203.0.113.7", "10.0.0.9", 1000+p, tcpFlagSYN))
+	}
+
+	// The scan again on a second interface: the same flows, not new ones.
+	for _, e := range rows[:25] {
+		e.Iface = "br0"
+		rows = append(rows, e)
 	}
 
 	// A SYN flood: 30 sources against one service.

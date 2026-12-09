@@ -58,13 +58,22 @@ func halfOpenGroups(rows []statEntry) ([]halfOpenGroup, []halfOpenGroup) {
 	bySrc := make(map[netip.Addr]*acc)
 	byDst := make(map[netip.AddrPort]*acc)
 
+	// A flow seen on several interfaces (bridge and port, --iface a,b) or in
+	// both directions of a forward has one row each; count it once.
+	seen := make(map[[2]netip.AddrPort]struct{})
+
 	for i := range rows {
 		e := &rows[i]
 		if !isHalfOpen(e) {
 			continue
 		}
 
-		dst := netip.AddrPortFrom(e.DstIP, e.DstPort)
+		src, dst := netip.AddrPortFrom(e.SrcIP, e.SrcPort), netip.AddrPortFrom(e.DstIP, e.DstPort)
+		if _, dup := seen[[2]netip.AddrPort{src, dst}]; dup {
+			continue
+		}
+
+		seen[[2]netip.AddrPort{src, dst}] = struct{}{}
 
 		s := bySrc[e.SrcIP]
 		if s == nil {
