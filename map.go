@@ -51,7 +51,7 @@ var (
 	// Per-flow annotation maps, set by run for the modes that write them
 	// (nil otherwise), and their per-read snapshots. flow_app_proto is
 	// passed to listMap instead, for historical reasons.
-	flowRTTMap, flowDNSMap, natMap, connFailMap, flowFirstMap, flowRoleMap *ebpf.Map
+	flowRTTMap, flowDNSMap, natMap, connFailMap, flowFirstMap, flowRoleMap, flowConnectMap *ebpf.Map
 
 	appProtoSnap flowSnapshot[tcFlowkey, uint8]
 	rttSnap      flowSnapshot[tcFlowkey, uint32]
@@ -60,6 +60,7 @@ var (
 	connFailSnap flowSnapshot[tcFlowkey, kprobeConnfail]
 	firstSnap    flowSnapshot[tcStatkey, uint32]
 	roleSnap     flowSnapshot[tcFlowkey, uint8]
+	connectSnap  flowSnapshot[tcFlowkey, uint32]
 
 	// clockNow is the instant of the current listMap read; see flowClock.
 	clockNow flowClock
@@ -232,6 +233,7 @@ func listMap(m *ebpf.Map, l7 *ebpf.Map, start time.Time, buf []statEntry) ([]sta
 	connFailSnap.read(connFailMap)
 	firstSnap.read(flowFirstMap)
 	roleSnap.read(flowRoleMap)
+	connectSnap.read(flowConnectMap)
 	clear(connFailHit)
 
 	clockNow = readFlowClock()
@@ -451,6 +453,10 @@ func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow 
 func annotate(e *statEntry, fk, rev tcFlowkey) {
 	if rtt, ok := lookupEither(rttSnap.m, fk, rev); ok {
 		e.SRTTUs = rtt
+	}
+
+	if us, ok := lookupEither(connectSnap.m, fk, rev); ok {
+		e.ConnectUs = us
 	}
 
 	if di, ok := lookupEither(dnsSnap.m, fk, rev); ok && di.Responses > 0 {

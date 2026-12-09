@@ -78,6 +78,9 @@ type statEntry struct {
 	// SRTTUs is the flow's smoothed TCP RTT in microseconds, as last seen
 	// by the kernel (TCP in KProbes, TC and cgroup modes; 0 = no sample).
 	SRTTUs uint32 `json:"srttUs,omitempty"`
+	// ConnectUs is how long the local connect() took, SYN to ESTABLISHED,
+	// SYN retransmits included (KProbes, connections we opened; 0 = none).
+	ConnectUs uint32 `json:"connectUs,omitempty"`
 	// IdleSec is the seconds since LastSeen; JSON renders it only when
 	// LastSeen is known (MarshalJSON).
 	IdleSec uint32 `json:"-"`

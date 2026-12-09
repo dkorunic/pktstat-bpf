@@ -208,6 +208,11 @@ func outputPlain(m []statEntry, showProcessInfo bool) string {
 			sb.WriteString((time.Duration(v.SRTTUs) * time.Microsecond).String())
 		}
 
+		if v.ConnectUs != 0 {
+			sb.WriteString(", connect: ")
+			sb.WriteString((time.Duration(v.ConnectUs) * time.Microsecond).String())
+		}
+
 		if v.DNSResponses != 0 {
 			sb.WriteString(", dns: ")
 			sb.WriteString(v.DNSRcode)

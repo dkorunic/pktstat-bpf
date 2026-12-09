@@ -169,10 +169,12 @@ type kprobeStatvalue struct {
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	kprobeMapConnFail          = "conn_fail"
+	kprobeMapConnectStart      = "connect_start"
 	kprobeMapDnsEvents         = "dns_events"
 	kprobeMapDnsPending        = "dns_pending"
 	kprobeMapDnsScratch        = "dns_scratch"
 	kprobeMapFlowAppProto      = "flow_app_proto"
+	kprobeMapFlowConnect       = "flow_connect"
 	kprobeMapFlowDns           = "flow_dns"
 	kprobeMapFlowFirst         = "flow_first"
 	kprobeMapFlowRole          = "flow_role"
@@ -280,10 +282,12 @@ type kprobeProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type kprobeMapSpecs struct {
 	ConnFail        *ebpf.MapSpec `ebpf:"conn_fail"`
+	ConnectStart    *ebpf.MapSpec `ebpf:"connect_start"`
 	DnsEvents       *ebpf.MapSpec `ebpf:"dns_events"`
 	DnsPending      *ebpf.MapSpec `ebpf:"dns_pending"`
 	DnsScratch      *ebpf.MapSpec `ebpf:"dns_scratch"`
 	FlowAppProto    *ebpf.MapSpec `ebpf:"flow_app_proto"`
+	FlowConnect     *ebpf.MapSpec `ebpf:"flow_connect"`
 	FlowDns         *ebpf.MapSpec `ebpf:"flow_dns"`
 	FlowFirst       *ebpf.MapSpec `ebpf:"flow_first"`
 	FlowRole        *ebpf.MapSpec `ebpf:"flow_role"`
@@ -337,10 +341,12 @@ func (o *kprobeObjects) Close() error {
 // It can be passed to loadKprobeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type kprobeMaps struct {
 	ConnFail        *ebpf.Map `ebpf:"conn_fail"`
+	ConnectStart    *ebpf.Map `ebpf:"connect_start"`
 	DnsEvents       *ebpf.Map `ebpf:"dns_events"`
 	DnsPending      *ebpf.Map `ebpf:"dns_pending"`
 	DnsScratch      *ebpf.Map `ebpf:"dns_scratch"`
 	FlowAppProto    *ebpf.Map `ebpf:"flow_app_proto"`
+	FlowConnect     *ebpf.Map `ebpf:"flow_connect"`
 	FlowDns         *ebpf.Map `ebpf:"flow_dns"`
 	FlowFirst       *ebpf.Map `ebpf:"flow_first"`
 	FlowRole        *ebpf.Map `ebpf:"flow_role"`
@@ -355,10 +361,12 @@ type kprobeMaps struct {
 func (m *kprobeMaps) Close() error {
 	return _KprobeClose(
 		m.ConnFail,
+		m.ConnectStart,
 		m.DnsEvents,
 		m.DnsPending,
 		m.DnsScratch,
 		m.FlowAppProto,
+		m.FlowConnect,
 		m.FlowDns,
 		m.FlowFirst,
 		m.FlowRole,

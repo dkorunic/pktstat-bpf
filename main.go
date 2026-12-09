@@ -189,6 +189,7 @@ func run() int {
 		dnsEvents = objsKprobe.DnsEvents
 		connFailMap = objsKprobe.ConnFail
 		flowRoleMap = objsKprobe.FlowRole
+		flowConnectMap = objsKprobe.FlowConnect
 
 		cgroupSpec := loadAndPatchSpec("cgroup", loadCgroup, cgroupFsMagic)
 
@@ -776,7 +777,7 @@ func applyMaxEntries(spec *ebpf.CollectionSpec) {
 		return
 	}
 
-	for _, name := range [...]string{"pkt_count", "sock_info", "flow_app_proto", "flow_rtt", "flow_dns", "nat_xlat", "conn_fail", "flow_first", "flow_role"} {
+	for _, name := range [...]string{"pkt_count", "sock_info", "flow_app_proto", "flow_rtt", "flow_dns", "nat_xlat", "conn_fail", "flow_first", "flow_role", "flow_connect"} {
 		if m, ok := spec.Maps[name]; ok && m != nil {
 			m.MaxEntries = uint32(*maxEntries) //nolint:gosec // bounded to MaxUint32 in parseFlags
 		}

@@ -312,6 +312,33 @@ func TestAddStatsSRTT(t *testing.T) { //nolint:paralleltest // sets the package-
 	}
 }
 
+// Connect time is keyed local → remote; the reply row finds it reversed.
+func TestAddStatsConnect(t *testing.T) { //nolint:paralleltest // sets the package-level connectSnap
+	local := netip.MustParseAddr("10.0.0.1")
+	remote := netip.MustParseAddr("8.8.8.8")
+
+	saved := connectSnap.m
+	t.Cleanup(func() { connectSnap.m = saved })
+
+	connectSnap.m = map[tcFlowkey]uint32{mkTcFlowkey(local, remote, 60000, 443, protoTCPNum): 1003000}
+
+	val := tcStatvalue{Packets: 1, Bytes: 64}
+
+	for _, tc := range []struct {
+		name string
+		key  tcStatkey
+		want uint32
+	}{
+		{"send", mkTcStatkey(local, remote, 60000, 443, protoTCPNum), 1003000},
+		{"receive", mkTcStatkey(remote, local, 443, 60000, protoTCPNum), 1003000},
+		{"unknown flow", mkTcStatkey(local, remote, 60001, 443, protoTCPNum), 0},
+	} {
+		if got := addStats(nil, tc.key, val, nil, 1.0)[0].ConnectUs; got != tc.want {
+			t.Errorf("%s: ConnectUs = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
 // DNS info is stored client→server; both rows of the exchange get it, with
 // the mean latency over matched responses only.
 func TestAddStatsDNS(t *testing.T) { //nolint:paralleltest // sets the package-level dnsSnap

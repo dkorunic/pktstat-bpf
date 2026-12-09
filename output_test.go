@@ -103,6 +103,7 @@ func TestOutputPlainAnnotations(t *testing.T) {
 	e := mkEntry("UDP", 40000, 53)
 	e.TCPFlags = 0x12
 	e.SRTTUs = 1500
+	e.ConnectUs = 1003000
 	e.DNSRcode, e.DNSResponses, e.DNSErrors, e.DNSLatencyUs = dnsRcodeName(3), 3, 1, 2500
 	e.NatSrcIP, e.NatDstIP = netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("10.244.0.7")
 	e.NatSrcPort, e.NatDstPort = 40000, 5353
@@ -110,7 +111,7 @@ func TestOutputPlainAnnotations(t *testing.T) {
 	out := outputPlain([]statEntry{e}, false)
 
 	for _, want := range []string{
-		"flags: SYN|ACK", "srtt: 1.5ms", "dns: NXDOMAIN", "dnsErrors: 1/3", "dnsLatency: 2.5ms",
+		"flags: SYN|ACK", "srtt: 1.5ms", "connect: 1.003s", "dns: NXDOMAIN", "dnsErrors: 1/3", "dnsLatency: 2.5ms",
 		"nat: 192.0.2.1:40000 -> 10.244.0.7:5353",
 	} {
 		if !strings.Contains(out, want) {
@@ -124,7 +125,7 @@ func TestOutputPlainAnnotations(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		`"tcpFlags":"SYN|ACK"`, `"srttUs":1500`, `"dnsRcode":"NXDOMAIN"`, `"dnsLatencyUs":2500`,
+		`"tcpFlags":"SYN|ACK"`, `"srttUs":1500`, `"connectUs":1003000`, `"dnsRcode":"NXDOMAIN"`, `"dnsLatencyUs":2500`,
 		`"natDstIp":"10.244.0.7"`, `"natDstPort":5353`,
 	} {
 		if !strings.Contains(string(js), want) {

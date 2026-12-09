@@ -726,6 +726,26 @@ struct {
   __type(value, __u8);
 } flow_role SEC(".maps");
 
+// Connect time: CLOSE → SYN_SENT stamps the socket in connect_start (inside
+// tcp_v{4,6}_connect, before the source port is picked, so keyed by socket
+// and not by tuple), and SYN_SENT → ESTABLISHED moves the elapsed time into
+// flow_connect, keyed local → remote like flow_role. Unlike srtt it includes
+// SYN retransmits: one lost SYN reads as ~1 s. Client side only: an accepted
+// child socket is created at the final ACK, so its handshake is not timed.
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, 16384); // in-flight connects only
+  __type(key, __u64);
+  __type(value, __u64);
+} connect_start SEC(".maps");
+
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, MAX_ENTRIES);
+  __type(key, flowkey);
+  __type(value, __u32);
+} flow_connect SEC(".maps");
+
 static inline __attribute__((always_inline)) __u8 conn_fail_reason(int err) {
   switch (err) {
   case 0:
@@ -758,12 +778,28 @@ int inet_sock_set_state(struct trace_event_raw_inet_sock_set_state *ctx) {
   }
   int old = ctx->oldstate;
   struct sock *sk = (struct sock *)ctx->skaddr;
+  __u64 skp = (__u64)sk;
   int err = 0;
   __u8 role = 0;
+  __u32 connect_us = 0;
+
+  if (ctx->newstate == TCP_SYN_SENT) {
+    if (!aggregate_only) {
+      __u64 now = bpf_ktime_get_ns();
+      bpf_map_update_elem(&connect_start, &skp, &now, BPF_ANY);
+    }
+    return 0;
+  }
 
   if (ctx->newstate == TCP_ESTABLISHED) {
     if (old == TCP_SYN_SENT) {
       role = ROLE_CLIENT;
+      __u64 *start = bpf_map_lookup_elem(&connect_start, &skp);
+      if (start) {
+        __u64 d = (bpf_ktime_get_ns() - *start) / 1000;
+        connect_us = d > 0xffffffff ? 0xffffffff : d;
+        bpf_map_delete_elem(&connect_start, &skp);
+      }
     } else if (old == TCP_SYN_RECV) {
       role = ROLE_SERVER;
     } else {
@@ -773,6 +809,9 @@ int inet_sock_set_state(struct trace_event_raw_inet_sock_set_state *ctx) {
     if (old == TCP_LAST_ACK || old == TCP_TIME_WAIT || old == TCP_LISTEN ||
         old == TCP_CLOSE) {
       return 0;
+    }
+    if (old == TCP_SYN_SENT) {
+      bpf_map_delete_elem(&connect_start, &skp);
     }
     err = BPF_CORE_READ(sk, sk_err);
     if (err == 0 && old != TCP_SYN_SENT) {
@@ -810,6 +849,9 @@ int inet_sock_set_state(struct trace_event_raw_inet_sock_set_state *ctx) {
   flowkey_of(&key, &fk);
   if (role) {
     bpf_map_update_elem(&flow_role, &fk, &role, BPF_ANY);
+    if (connect_us) {
+      bpf_map_update_elem(&flow_connect, &fk, &connect_us, BPF_ANY);
+    }
     return 0;
   }
   connfail cf = {
