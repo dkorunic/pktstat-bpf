@@ -254,6 +254,25 @@ func TestAddStatsReverseDirectionTCP(t *testing.T) {
 	}
 }
 
+// A protocol recognised from one side only caches UNKNOWN for the other
+// direction (packet modes sniff both); that row must still take the label.
+func TestAddStatsReverseOverUnknown(t *testing.T) {
+	t.Parallel()
+
+	client := netip.MustParseAddr("10.0.0.1")
+	server := netip.MustParseAddr("10.0.0.2")
+
+	// The server's greeting identified MySQL; the client's reply did not.
+	greetFK := mkTcFlowkey(server, client, 3306, 51200, protoTCPNum)
+	replyFK := mkTcFlowkey(client, server, 51200, 3306, protoTCPNum)
+	appByFlow := map[tcFlowkey]uint8{greetFK: appProtoMySQL, replyFK: appProtoUnknown}
+
+	key := mkTcStatkey(client, server, 51200, 3306, protoTCPNum)
+	if got := addStats(nil, key, tcStatvalue{Packets: 1, Bytes: 100}, appByFlow, 1.0)[0].AppProto; got != "MySQL" {
+		t.Errorf("AppProto = %q, want MySQL from the reverse direction", got)
+	}
+}
+
 func TestAddStatsReverseDirectionTCPRetransmit(t *testing.T) {
 	t.Parallel()
 

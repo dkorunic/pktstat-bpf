@@ -202,6 +202,33 @@ dns_track_skb(void *ctx, struct sk_buff *skb, const statkey *key) {
                         sizeof(c->ev) + len);
 }
 
+// stash_tcp_send builds the send-side key for sk and parks it in
+// tcp_send_inflight for tcp_sendmsg_ret. False when sk is not IPv4/IPv6.
+static inline __attribute__((always_inline)) bool
+stash_tcp_send(struct sock *sk, statkey *key) {
+  __builtin_memset(key, 0, sizeof(*key));
+
+  __u64 tid = bpf_get_current_pid_tgid();
+  pid_t pid = tid >> 32;
+
+  // Drop any stash a missed return left behind, so the kretprobe of a call
+  // that bails out below cannot count it against the old flow.
+  bpf_map_delete_elem(&tcp_send_inflight, &tid);
+
+  if (!process_tcp(false, sk, key, pid))
+    return false;
+
+  if (pid > 0) {
+    bpf_get_current_comm(&key->comm, sizeof(key->comm));
+  }
+  key->cgroupid = get_current_cgroup_id();
+  key->netns = sk_netns(sk);
+  key->dir = DIR_OUT;
+
+  bpf_map_update_elem(&tcp_send_inflight, &tid, key, BPF_ANY);
+  return true;
+}
+
 // Entry: build the flow key and sniff L7 from the user buffer, which is only
 // readable here. Bytes are counted on return: `size` is what was asked for,
 // not what was queued — a non-blocking socket with a full send buffer
@@ -210,26 +237,8 @@ dns_track_skb(void *ctx, struct sk_buff *skb, const statkey *key) {
 SEC("kprobe/tcp_sendmsg")
 int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
   statkey key;
-  __builtin_memset(&key, 0, sizeof(key));
-
-  pid_t pid = bpf_get_current_pid_tgid() >> 32;
-  __u64 tid = bpf_get_current_pid_tgid();
-
-  // Drop any stash a missed return left behind, so the kretprobe of a call
-  // that bails out below cannot count it against the old flow.
-  bpf_map_delete_elem(&tcp_send_inflight, &tid);
-
-  if (!process_tcp(false, sk, &key, pid))
+  if (!stash_tcp_send(sk, &key))
     return 0;
-
-  if (pid > 0) {
-    bpf_get_current_comm(&key.comm, sizeof(key.comm));
-  }
-  key.cgroupid = get_current_cgroup_id();
-  key.netns = sk_netns(sk);
-  key.dir = DIR_OUT;
-
-  bpf_map_update_elem(&tcp_send_inflight, &tid, &key, BPF_ANY);
 
   sniff_tcp_sendmsg(ctx, msg, size, &key);
   record_srtt(sk, &key);
@@ -237,7 +246,23 @@ int BPF_KPROBE(tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size) {
   return 0;
 }
 
-// Return: count the bytes tcp_sendmsg actually queued.
+// Before 6.5, sendfile() and splice() to a TCP socket go through
+// tcp_sendpage, never tcp_sendmsg (6.5 routed them through tcp_sendmsg with
+// MSG_SPLICE_PAGES and removed it); without this a static-file server's
+// output was invisible. Its return is counted by tcp_sendmsg_ret as well.
+// Attached only where the symbol exists. The data is page-cache pages, so
+// there is no user buffer to sniff.
+SEC("kprobe/tcp_sendpage")
+int BPF_KPROBE(tcp_sendpage, struct sock *sk) {
+  statkey key;
+  if (stash_tcp_send(sk, &key)) {
+    record_srtt(sk, &key);
+  }
+
+  return 0;
+}
+
+// Return: count the bytes tcp_sendmsg (or tcp_sendpage) actually queued.
 SEC("kretprobe/tcp_sendmsg")
 int BPF_KRETPROBE(tcp_sendmsg_ret, int ret) {
   __u64 tid = bpf_get_current_pid_tgid();
@@ -627,8 +652,16 @@ int BPF_KPROBE(ipv6_rcv, struct sk_buff *skb, struct net_device *dev,
 
 // TCP retransmissions counted under synthetic proto 253 (PROTO_TCP_RETX) so
 // they appear as their own flow rows without colliding with regular TCP.
-SEC("kprobe/tcp_retransmit_skb")
-int BPF_KPROBE(tcp_retransmit_skb, struct sock *sk, struct sk_buff *skb) {
+//
+// The tcp:tcp_retransmit_skb tracepoint fires only once a retransmit went
+// out, with skb already cut down to what was resent. A kprobe on
+// tcp_retransmit_skb counted on entry instead: attempts that failed (-EBUSY
+// while the original still sat in the host queue, which the timer retries)
+// and the whole multi-segment skb when only `segs` of it were resent.
+SEC("raw_tracepoint/tcp_retransmit_skb")
+int tcp_retransmit_skb(struct bpf_raw_tracepoint_args *ctx) {
+  struct sock *sk = (struct sock *)ctx->args[0];
+  struct sk_buff *skb = (struct sk_buff *)ctx->args[1];
   if (unlikely(!sk || !skb)) {
     return 0;
   }

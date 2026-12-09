@@ -208,6 +208,7 @@ func run() int { //nolint:maintidx // the mode switch: each case wires one objec
 		cGroupCacheInit()
 
 		links = startKProbes(kprobeHooks(&objsKprobe), links)
+		links = startRetransmits(objsKprobe.TcpRetransmitSkb, links)
 		links = startConnFail(objsKprobe.InetSockSetState, links)
 		links = startCGroupTrace(objsCgroup, links)
 
@@ -319,8 +320,10 @@ func kprobeHooks(objs *kprobeObjects) []kprobeHook {
 	return []kprobeHook{
 		{kprobe: "tcp_sendmsg", prog: objs.TcpSendmsg},
 		{kprobe: "tcp_sendmsg", prog: objs.TcpSendmsgRet, ret: true},
+		// sendfile/splice before 6.5; the same return probe counts it.
+		{kprobe: "tcp_sendpage", prog: objs.TcpSendpage, optional: true},
+		{kprobe: "tcp_sendpage", prog: objs.TcpSendmsgRet, ret: true, optional: true},
 		{kprobe: "tcp_cleanup_rbuf", prog: objs.TcpCleanupRbuf},
-		{kprobe: "tcp_retransmit_skb", prog: objs.TcpRetransmitSkb},
 		{kprobe: "ip_send_skb", prog: objs.IpSendSkb},
 		{kprobe: "ip6_send_skb", prog: objs.Ip6SendSkb},
 		{kprobe: "skb_consume_udp", prog: objs.SkbConsumeUdp},

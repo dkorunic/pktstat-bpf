@@ -62,7 +62,7 @@ flowchart TB
   subgraph kernel["Kernel attach surfaces"]
     direction LR
     nic{{"NIC RX / TX path<br/>(driver, XDP, TC qdisc)"}}
-    l4fns{{"Kernel L4 / IP funcs<br/>tcp_sendmsg, tcp_cleanup_rbuf,<br/>tcp_retransmit_skb,<br/>ip{6}_send_skb, skb_consume_udp,<br/>__icmp_send, icmp{v6}_rcv,<br/>ip{6}_local_out, ip{v6}_rcv"}}
+    l4fns{{"Kernel L4 / IP funcs<br/>tcp_sendmsg, tcp_sendpage, tcp_cleanup_rbuf,<br/>tcp:tcp_retransmit_skb,<br/>ip{6}_send_skb, skb_consume_udp,<br/>__icmp_send, icmp{v6}_rcv,<br/>ip{6}_local_out, ip{v6}_rcv"}}
     inet_sk{{"inet_sock_create<br/>inet_sock_release"}}
     cg_mk{{"cgroup_mkdir<br/>raw tracepoint"}}
   end
@@ -209,12 +209,12 @@ The `bytes` and `packets` columns are **not directly comparable across capture m
 | TC (default)              | `skb->len` at TCX ingress/egress                              | L2+ (eth + VLAN + L3 + L4 + payload) | After GRO on ingress and before GSO segmentation on egress (when the NIC offloads TSO/GSO) — a single increment may cover a multi-MTU super-frame. No FCS.                                      |
 | XDP                       | `bpf_xdp_get_buff_len(xdp)`                                   | L2+ (eth + VLAN + L3 + L4 + payload) | Runs before GRO, so each increment is one NIC frame. Ingress only.                                                                                                                              |
 | cgroup_skb                | `skb->len` at `cgroup_skb/{ingress,egress}`                   | L3+ (IP + L4 + payload)              | The skb has already been advanced past the Ethernet header at this hook, so eth + VLAN bytes are excluded — roughly 14 B/packet lower than TC for the same flow.                                |
-| KProbes (TCP)             | `tcp_sendmsg`'s `size` arg, `tcp_cleanup_rbuf`'s `copied` arg | **App payload only**                 | No TCP/IP/eth headers, no ACK overhead. Counts payload queued by `send()`/`write()` or consumed from the receive queue — not what is actually on the wire.                                      |
-| KProbes (UDP)             | `udphdr->len` on send, `len` arg on `skb_consume_udp`         | UDP header + payload                 | Send path returns the UDP length field (8 B header + data); receive path uses the kernel-supplied delivered length.                                                                             |
+| KProbes (TCP)             | `tcp_sendmsg` / `tcp_sendpage` return, `copied_seq` advance   | **App payload only**                 | No TCP/IP/eth headers, no ACK overhead. Counts payload queued by `send()`/`write()`/`sendfile()` or consumed from the receive queue — not what is actually on the wire. Kernel TLS sends are not seen. |
+| KProbes (UDP)             | `udphdr->len` − 8 on send, `len` arg on `skb_consume_udp`     | **App payload only**                 | Both directions count the datagram payload, as TCP does; empty datagrams are not counted.                                                                                                     |
 | KProbes (ICMP send)       | RFC-synthesized error size                                    | Synthesized, not wire bytes          | v4: `8 B ICMP hdr + orig IP hdr + ≤ 8 B body` (RFC 792). v6: `8 B ICMPv6 hdr + min(orig_packet, 1232)` (RFC 4443). This is the size of the error message being constructed, not the wire frame. |
 | KProbes (ICMP recv)       | IP payload length                                             | ICMP header + payload                | v4: IP `tot_len - ihl`; v6: IPv6 `payload_len`.                                                                                                                                                 |
 | KProbes (ESP/AH/GRE/OSPF) | `process_l4_skb` → IP payload length                          | L4 + payload (no IP/eth headers)     | TCP/UDP/ICMP are deliberately skipped on the `ip{,6}_{local_out,rcv}` hooks to avoid double-counting with the protocol-specific kprobes.                                                        |
-| KProbes (TCP retransmit)  | `skb->len` at `tcp_retransmit_skb`                            | TCP segment (header + data)          | Filed under synthetic proto `253` and displayed as a separate row; units differ from the surrounding `tcp_sendmsg` rows, which are app-payload bytes.                                           |
+| KProbes (TCP retransmit)  | `skb->len` at the `tcp:tcp_retransmit_skb` tracepoint         | **Payload retransmitted**            | Filed under synthetic proto `253` and displayed as a separate row. Counted only once a retransmit went out (tail-loss probes included), so it matches the socket's `bytes_retrans`.            |
 
 ### Direction
 
@@ -230,7 +230,7 @@ pktstat-bpf --cgroup /sys/fs/cgroup/mygroup --timeout 5s --aggregate-by dir --ex
 | TC | TCX ingress program | TCX egress program |
 | XDP | always (ingress-only hook) | — |
 | cgroup_skb | `cgroup_skb/ingress` | `cgroup_skb/egress` |
-| KProbes | `tcp_cleanup_rbuf`, `skb_consume_udp`, `icmp{,v6}_rcv`, `ip{,v6}_rcv` | `tcp_sendmsg`, `tcp_retransmit_skb`, `ip{,6}_send_skb`, `__icmp_send`, `icmp6_send`, `ip{,6}_local_out` |
+| KProbes | `tcp_cleanup_rbuf`, `skb_consume_udp`, `icmp{,v6}_rcv`, `ip{,v6}_rcv` | `tcp_sendmsg`, `tcp_sendpage` (<6.5), `tcp:tcp_retransmit_skb`, `ip{,6}_send_skb`, `__icmp_send`, `icmp6_send`, `ip{,6}_local_out` |
 
 In KProbes mode, UDP rows store the remote end as `src` and the local end as `dst` in both directions, so for UDP `dir` is the only thing that tells send from receive. Before this field existed, the two directions were merged into one row.
 
@@ -250,7 +250,7 @@ For the same TCP transfer of, say, an HTTP body of N bytes, the modes will repor
 - **XDP** ≈ wire bytes received (eth + IP + TCP + payload, plus ACKs received). One packet per NIC frame.
 - **TC** ≈ both directions, with GRO/GSO inflation; totals are close to what `/proc/net/dev` reports for the interface.
 - **cgroup_skb** ≈ TC numbers minus ~14 B/packet (no eth header), but with PID attribution.
-- **KProbes** ≈ N bytes of app payload across `tcp_sendmsg` / `tcp_cleanup_rbuf` rows — no headers, no ACK overhead. Retransmits appear under proto `253` with TCP-segment-sized bytes (different units from the same flow's main row).
+- **KProbes** ≈ N bytes of app payload across `tcp_sendmsg` / `tcp_cleanup_rbuf` rows — no headers, no ACK overhead. Retransmits appear under proto `253`, counted as the payload actually resent.
 
 **Rule of thumb:** XDP and TC are wire-ish, cgroup_skb is L3-ish, KProbes are app-ish (with the per-protocol exceptions in the table above). If you need numbers that compare cleanly to wire captures (`tcpdump`, NIC counters), prefer XDP or TC; if you need per-process attribution, accept that KProbe and cgroup_skb numbers are measured at higher layers and will under-report wire bytes accordingly.
 

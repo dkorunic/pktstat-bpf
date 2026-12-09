@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"os"
 	"slices"
 
 	"github.com/cilium/ebpf"
@@ -53,8 +54,13 @@ func startKProbes(hooks []kprobeHook, links []link.Link) []link.Link {
 	links = slices.Grow(links, len(hooks))
 
 	initialLen := len(links)
+	missing := make(map[string]bool)
 
 	for _, kp := range hooks {
+		if missing[kp.kprobe] {
+			continue
+		}
+
 		if kp.ret {
 			l, err = attachKretprobe(kp)
 		} else {
@@ -62,6 +68,12 @@ func startKProbes(hooks []kprobeHook, links []link.Link) []link.Link {
 		}
 
 		if err != nil {
+			if kp.optional && errors.Is(err, os.ErrNotExist) {
+				missing[kp.kprobe] = true
+
+				continue
+			}
+
 			log.Printf("Unable to attach %q KProbe (return: %v): %v", kp.kprobe, kp.ret, err)
 
 			continue
@@ -456,6 +468,20 @@ func startConnFail(prog *ebpf.Program, links []link.Link) []link.Link {
 	l, err := link.Tracepoint("sock", "inet_sock_set_state", prog, nil)
 	if err != nil {
 		log.Printf("Warning: failed-connection tracking disabled: %v", err)
+
+		return links
+	}
+
+	return append(links, l)
+}
+
+// startRetransmits attaches the TCP retransmit counter (KProbes mode) to the
+// tcp:tcp_retransmit_skb tracepoint, raw so the program sees (sk, skb)
+// unchanged across kernels. Without it TCP-RETX rows are simply absent.
+func startRetransmits(prog *ebpf.Program, links []link.Link) []link.Link {
+	l, err := link.AttachRawTracepoint(link.RawTracepointOptions{Name: "tcp_retransmit_skb", Program: prog})
+	if err != nil {
+		log.Printf("Warning: TCP retransmit counting disabled: %v", err)
 
 		return links
 	}

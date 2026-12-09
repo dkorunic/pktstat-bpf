@@ -134,6 +134,9 @@ type kprobeHook struct {
 	prog   *ebpf.Program
 	kprobe string
 	ret    bool // attach as a kretprobe (function return)
+	// optional: the function exists only on some kernels; a missing symbol
+	// skips this hook and every later one on it, silently.
+	optional bool
 }
 
 // aggEntry is one aggregated row: either the grand total (Key == "") or one

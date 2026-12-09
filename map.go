@@ -415,10 +415,12 @@ func listMapIterate(m *ebpf.Map, appProtoByFlow map[tcFlowkey]uint8, start time.
 func addStats(stats []statEntry, key tcStatkey, val tcStatvalue, appProtoByFlow map[tcFlowkey]uint8, dur float64) []statEntry {
 	fk := statkeyToFlowkey(key)
 	rev := reverseFlowkey(fk)
-	proto, found := appProtoByFlow[fk]
+	proto := appProtoByFlow[fk]
 
-	// L7 may be cached on the opposite kprobe direction; try reverse on TCP miss.
-	if !found && (key.Proto == protoTCPNum || key.Proto == protoTCPRetx) {
+	// L7 may be cached on the opposite direction only: the other kprobe hook,
+	// or, for a protocol recognised from one side (the MySQL server greeting,
+	// the PostgreSQL client startup), a cached UNKNOWN for this direction.
+	if proto == appProtoUnknown && (key.Proto == protoTCPNum || key.Proto == protoTCPRetx) {
 		proto = appProtoByFlow[rev]
 	}
 

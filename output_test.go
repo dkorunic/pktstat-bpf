@@ -1797,3 +1797,38 @@ func TestOutputResolveAndConnFail(t *testing.T) {
 		t.Errorf("dsthost key = %q", got)
 	}
 }
+
+// The TUI / filter searches what the table shows: names, MACs, interface and
+// drop reason too, but never the "invalid IP" of an L2 row's empty address
+// or the "0" of a row without a pid.
+func TestRowMatchesText(t *testing.T) {
+	t.Parallel()
+
+	l2 := statEntry{Proto: protoL2, SrcMAC: "aa:bb:cc:00:11:22", DstMAC: "ff:ff:ff:ff:ff:ff"}
+	ip := statEntry{
+		Proto: protoTCP, SrcIP: netip.MustParseAddr("10.0.0.1"), DstIP: netip.MustParseAddr("10.0.0.2"),
+		SrcPort: 51200, DstPort: 443, SrcHost: "client.example", DstHost: "api.github.com",
+		Iface: "eth1", Reason: "NO_SOCKET",
+	}
+
+	cases := []struct {
+		e      statEntry
+		needle string
+		want   bool
+	}{
+		{l2, "invalid", false},
+		{l2, "aa:bb:cc", true},
+		{ip, "github", true},
+		{ip, "eth1", true},
+		{ip, "no_socket", true},
+		{ip, "10.0.0.2", true},
+		{ip, "0", true}, // the addresses contain it
+		{statEntry{Proto: protoL2}, "0", false},
+	}
+
+	for _, c := range cases {
+		if got := rowMatchesText(c.e, c.needle); got != c.want {
+			t.Errorf("rowMatchesText(%+v, %q) = %v, want %v", c.e, c.needle, got, c.want)
+		}
+	}
+}

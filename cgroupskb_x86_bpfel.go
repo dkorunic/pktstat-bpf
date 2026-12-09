@@ -115,10 +115,11 @@ type cgroupSkbFragports struct {
 }
 
 type cgroupSkbSockinfo struct {
-	_     structs.HostLayout
-	Comm  [16]uint8
-	Pid   int32
-	Netns uint32
+	_        structs.HostLayout
+	Comm     [16]uint8
+	Pid      int32
+	Netns    uint32
+	Cgroupid uint64
 }
 
 type cgroupSkbStatkey struct {

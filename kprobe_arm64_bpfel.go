@@ -227,6 +227,7 @@ const (
 	kprobeProgTcpRetransmitSkb = "tcp_retransmit_skb"
 	kprobeProgTcpSendmsg       = "tcp_sendmsg"
 	kprobeProgTcpSendmsgRet    = "tcp_sendmsg_ret"
+	kprobeProgTcpSendpage      = "tcp_sendpage"
 	kprobeVarAggregateOnly     = "aggregate_only"
 	kprobeVarArpEnabled        = "arp_enabled"
 	kprobeVarCgrpfsMagic       = "cgrpfs_magic"
@@ -304,6 +305,7 @@ type kprobeProgramSpecs struct {
 	TcpRetransmitSkb *ebpf.ProgramSpec `ebpf:"tcp_retransmit_skb"`
 	TcpSendmsg       *ebpf.ProgramSpec `ebpf:"tcp_sendmsg"`
 	TcpSendmsgRet    *ebpf.ProgramSpec `ebpf:"tcp_sendmsg_ret"`
+	TcpSendpage      *ebpf.ProgramSpec `ebpf:"tcp_sendpage"`
 }
 
 // kprobeMapSpecs contains maps before they are loaded into the kernel.
@@ -459,6 +461,7 @@ type kprobePrograms struct {
 	TcpRetransmitSkb *ebpf.Program `ebpf:"tcp_retransmit_skb"`
 	TcpSendmsg       *ebpf.Program `ebpf:"tcp_sendmsg"`
 	TcpSendmsgRet    *ebpf.Program `ebpf:"tcp_sendmsg_ret"`
+	TcpSendpage      *ebpf.Program `ebpf:"tcp_sendpage"`
 }
 
 func (p *kprobePrograms) Close() error {
@@ -479,6 +482,7 @@ func (p *kprobePrograms) Close() error {
 		p.TcpRetransmitSkb,
 		p.TcpSendmsg,
 		p.TcpSendmsgRet,
+		p.TcpSendpage,
 	)
 }
 

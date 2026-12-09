@@ -206,6 +206,7 @@ typedef struct sockinfo_t {
   __u8 comm[TASK_COMM_LEN];
   pid_t pid;
   __u32 netns;
+  __u64 cgroupid; // cgroup v1 only: the creator's, from its subsys[0] walk
 } sockinfo;
 
 // Patched at load time; verifier folds the v1/v2 branch.
@@ -2071,7 +2072,10 @@ process_udp_send(struct sk_buff *skb, statkey *key, pid_t pid,
   if (!process_udp_recv(false, skb, key, pid, eth_proto, &udphdr))
     return 0;
 
-  return bpf_ntohs(BPF_CORE_READ(udphdr, len));
+  // Payload only, as skb_consume_udp's len is on receive (and as TCP
+  // counts); 0 for an empty datagram, which callers skip.
+  __u16 len = bpf_ntohs(BPF_CORE_READ(udphdr, len));
+  return len > sizeof(struct udphdr) ? len - sizeof(struct udphdr) : 0;
 }
 
 #ifdef PKTSTAT_NEEDS_CGROUP_HELPERS

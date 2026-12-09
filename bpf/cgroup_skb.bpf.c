@@ -72,7 +72,14 @@ process_cgroup_skb(struct __sk_buff *skb, __u8 dir) {
   // cgroup (under /sys/fs/cgroup/unified on hybrid hosts) is the best left.
   if (cgrpfs_magic == CGROUP2_FSMAGIC || !task_helper_ok) {
     key.cgroupid = bpf_skb_cgroup_id(skb);
-  } else {
+  } else if (likely(ski)) {
+    // v1: the creating task's cgroup, recorded at sock_create. The current
+    // task is wrong here: ingress runs in softirq, on whatever task the CPU
+    // interrupted.
+    key.cgroupid = ski->cgroupid;
+  } else if (dir == DIR_OUT) {
+    // ponytail: no sock_info (accepted or pre-existing socket); a send from
+    // process context is the sender's, softirq ACKs/retransmits still misfile.
     key.cgroupid = get_current_cgroup_id_v1();
   }
 
@@ -100,6 +107,11 @@ int cgroup_sock_create(struct bpf_sock *sk) {
   if (task_helper_ok) {
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
     ski.netns = BPF_CORE_READ(task, nsproxy, net_ns, ns.inum);
+    // Under v1 the packet hooks cannot ask the skb (bpf_skb_cgroup_id names
+    // a v2 cgroup) and the current task there may be anyone's.
+    if (cgrpfs_magic != CGROUP2_FSMAGIC) {
+      ski.cgroupid = get_current_cgroup_id_v1();
+    }
   }
 
   bpf_map_update_elem(&sock_info, &cookie, &ski, BPF_ANY);

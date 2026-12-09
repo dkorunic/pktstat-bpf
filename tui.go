@@ -233,11 +233,28 @@ func drawTUI(pktCount, l7, totalCount *ebpf.Map, startTime time.Time) {
 
 // rowMatchesText reports whether any displayed field of e contains needle
 // (already lowercased). Allocates per row, which is fine at TUI refresh rates.
+// Absent fields are blank, not "invalid IP" (an L2 row's) or "0" (no pid).
 func rowMatchesText(e statEntry, needle string) bool {
+	addr := func(a netip.Addr) string {
+		if !a.IsValid() {
+			return ""
+		}
+
+		return a.String()
+	}
+
+	pid, sport, dport := "", "", ""
+	if e.Pid > 0 {
+		pid = strconv.FormatInt(int64(e.Pid), 10)
+	}
+
+	if hasL4Ports(e.Proto) { // elsewhere the slots hold type/SPI/flags
+		sport, dport = strconv.FormatUint(uint64(e.SrcPort), 10), strconv.FormatUint(uint64(e.DstPort), 10)
+	}
+
 	for _, f := range [...]string{
-		e.SrcIP.String(), e.DstIP.String(), e.Proto, e.AppProto, e.Comm, e.CGroup,
-		strconv.FormatUint(uint64(e.SrcPort), 10), strconv.FormatUint(uint64(e.DstPort), 10),
-		strconv.FormatInt(int64(e.Pid), 10),
+		addr(e.SrcIP), addr(e.DstIP), e.SrcHost, e.DstHost, e.SrcMAC, e.DstMAC,
+		e.Proto, e.AppProto, e.Reason, e.Iface, netnsLabel(e), e.Comm, e.CGroup, sport, dport, pid,
 	} {
 		if strings.Contains(strings.ToLower(f), needle) {
 			return true
